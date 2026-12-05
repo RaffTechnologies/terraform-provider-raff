@@ -20,6 +20,9 @@ func dataSourceDatabase() *schema.Resource {
 			"engine_version":        {Type: schema.TypeString, Computed: true},
 			"server_version":        {Type: schema.TypeString, Computed: true, Description: "Full version the running server reports, e.g. `18.6`. Empty until the first reading after creation."},
 			"upgrade_versions":      {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}, Description: "Major versions this database can be upgraded to, newest first. Empty when there is none."},
+			"maintenance_day":       {Type: schema.TypeInt, Computed: true, Description: "Day of the weekly one-hour maintenance window in which Raff installs planned updates, UTC: 0 (Sunday) to 6 (Saturday)."},
+			"maintenance_hour":      {Type: schema.TypeInt, Computed: true, Description: "Start hour of the weekly maintenance window, 0 to 23 (UTC)."},
+			"maintenance_auto":      {Type: schema.TypeBool, Computed: true, Description: "True while Raff picks the maintenance window (always on the free plan)."},
 			"status":                {Type: schema.TypeString, Computed: true},
 			"plan_id":               {Type: schema.TypeInt, Computed: true},
 			"storage_gb":            {Type: schema.TypeInt, Computed: true},
@@ -77,6 +80,7 @@ func dataSourceDatabaseRead(ctx context.Context, d *schema.ResourceData, meta an
 	d.Set("engine_version", raff.StringValue(db.EngineVersion))
 	d.Set("server_version", raff.StringValue(db.ServerVersion))
 	d.Set("upgrade_versions", databaseUpgradeVersions(db))
+	setDatabaseMaintenance(ctx, d, client)
 	if db.Status != nil {
 		d.Set("status", string(*db.Status))
 	}
@@ -119,8 +123,10 @@ func dataSourceDatabasePlans() *schema.Resource {
 						"id":              {Type: schema.TypeInt, Computed: true},
 						"engine":          {Type: schema.TypeString, Computed: true},
 						"name":            {Type: schema.TypeString, Computed: true},
-						"vcpu":            {Type: schema.TypeInt, Computed: true},
+						"vcpu":            {Type: schema.TypeInt, Computed: true, Description: "Whole vCPUs, rounded up. A plan with less than one vCPU gives its exact CPU in cpu_milli."},
+						"cpu_milli":       {Type: schema.TypeInt, Computed: true, Description: "Exact CPU in millicores of a plan with less than one vCPU (the free plan: 500); 0 means vcpu applies."},
 						"memory_gib":      {Type: schema.TypeInt, Computed: true},
+						"memory_mib":      {Type: schema.TypeInt, Computed: true, Description: "Memory in MiB of a plan under 1 GiB (the free plan: 512); 0 means memory_gib applies."},
 						"storage_gib":     {Type: schema.TypeInt, Computed: true},
 						"is_free_tier":    {Type: schema.TypeBool, Computed: true},
 						"max_connections": {Type: schema.TypeInt, Computed: true},
@@ -147,7 +153,9 @@ func dataSourceDatabasePlansRead(ctx context.Context, d *schema.ResourceData, me
 			"engine":          string(p.Engine),
 			"name":            p.Name,
 			"vcpu":            p.Vcpu,
+			"cpu_milli":       raff.IntValue(p.CPUMilli),
 			"memory_gib":      p.MemoryGib,
+			"memory_mib":      raff.IntValue(p.MemoryMib),
 			"storage_gib":     p.StorageGib,
 			"is_free_tier":    raff.BoolValue(p.IsFreeTier),
 			"max_connections": raff.IntValue(p.MaxConnections),

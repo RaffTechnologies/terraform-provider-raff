@@ -111,12 +111,29 @@ func resourceDatabase() *schema.Resource {
 				ValidateFunc: validation.StringInSlice([]string{"queue", "cache"}, false),
 				Description:  "Valkey only, set at create. `queue` (default) keeps every key and refuses writes when memory is full; `cache` drops the least recently used keys. It cannot change on a running database yet, so a change is refused instead of replacing the database. Not read back from the API.",
 			},
+			"maintenance_day": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				Computed:     true,
+				ValidateFunc: validation.IntBetween(0, 6),
+				RequiredWith: []string{"maintenance_hour"},
+				Description:  "Day of the weekly one-hour maintenance window in which Raff installs planned updates, UTC: 0 (Sunday) to 6 (Saturday). Set it with `maintenance_hour`. Leave both out to let Raff pick the window from the database's traffic. Removing them later keeps the window that was set. A free database cannot set it: Raff picks its window.",
+			},
+			"maintenance_hour": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				Computed:     true,
+				ValidateFunc: validation.IntBetween(0, 23),
+				RequiredWith: []string{"maintenance_day"},
+				Description:  "Start hour of the weekly maintenance window, 0 to 23 (UTC). Set it with `maintenance_day`.",
+			},
 
 			// Computed
 			"database_id":           {Type: schema.TypeString, Computed: true, Description: "Short database ID used in hostnames and the API."},
 			"status":                {Type: schema.TypeString, Computed: true},
 			"server_version":        {Type: schema.TypeString, Computed: true, Description: "Full version the running server reports, e.g. `18.6`. Empty until the first reading after creation."},
 			"upgrade_versions":      {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}, Description: "Major versions this database can be upgraded to, newest first. Empty when there is none."},
+			"maintenance_auto":      {Type: schema.TypeBool, Computed: true, Description: "True while Raff picks the maintenance window (always on the free plan)."},
 			"is_free":               {Type: schema.TypeBool, Computed: true, Description: "True on the free plan. Free databases pause after 7 days without connections."},
 			"host":                  {Type: schema.TypeString, Computed: true, Description: "Private hostname, reachable inside the VPC."},
 			"port":                  {Type: schema.TypeInt, Computed: true, Description: "Private port."},
@@ -170,10 +187,28 @@ type resourceGetter interface{ Get(string) any }
 
 // resourceDatabaseCustomizeDiff refuses settings the engine does not have, a
 // valkey_mode change on a running database (the API cannot change it yet,
-// and replacing a Valkey would lose its keys), and an engine_version change
-// the database cannot take in place.
+// and replacing a Valkey would lose its keys), an engine_version change the
+// database cannot take in place, and a maintenance window on a new database
+// on the free plan (the API refuses it only once the database exists).
 func resourceDatabaseCustomizeDiff(_ context.Context, d *schema.ResourceDiff, _ any) error {
 	engine := d.Get("engine").(string)
+	if d.Id() == "" {
+		_, window := d.GetOkExists("maintenance_day")
+		_, paid := d.GetOkExists("plan_id")
+		// A plan_id that is set but not known before the apply is not the free default.
+		if cfg := d.GetRawConfig(); !cfg.IsNull() && !cfg.GetAttr("plan_id").IsNull() {
+			paid = true
+		}
+		if window && !paid {
+			return fmt.Errorf("maintenance_day and maintenance_hour need a paid plan_id: Raff picks the maintenance window of a free database")
+		}
+	}
+	// Setting the window ends Raff's pick: the flag is known after the apply.
+	if d.Id() != "" && d.HasChanges("maintenance_day", "maintenance_hour") {
+		if err := d.SetNewComputed("maintenance_auto"); err != nil {
+			return err
+		}
+	}
 	if len(databaseExtensions(d)) > 0 && engine != "postgres" {
 		return fmt.Errorf("extensions are for PostgreSQL only, not %s", engine)
 	}
@@ -208,7 +243,7 @@ func resourceDatabaseCustomizeDiff(_ context.Context, d *schema.ResourceDiff, _ 
 // the API to judge.
 func checkDatabaseVersionChange(engine, old, current string) error {
 	if engine != "postgres" {
-		return fmt.Errorf("engine_version cannot change on a running %s database (%s to %s). Only PostgreSQL upgrades in place. To move to another version, create a new raff_database on it and move the data.", engine, old, current)
+		return fmt.Errorf("engine_version cannot change on a running %s database (%s to %s). Only PostgreSQL upgrades in place. If the database changed version outside Terraform (Raff moves a database to a newer version when the older one reaches the end of its support), set engine_version = %q. To move to another version yourself, create a new raff_database on it and move the data.", engine, old, current, old)
 	}
 	o, errOld := strconv.Atoi(old)
 	n, errNew := strconv.Atoi(current)
@@ -294,7 +329,43 @@ func resourceDatabaseCreate(ctx context.Context, d *schema.ResourceData, meta an
 		}
 		waitForDatabasePublic(waitCtx, client, id)
 	}
+
+	if _, ok := d.GetOkExists("maintenance_day"); ok {
+		if diags := setDatabaseMaintenanceWindow(ctx, d, client); diags.HasError() {
+			return diags
+		}
+	}
 	return resourceDatabaseRead(ctx, d, meta)
+}
+
+// setDatabaseMaintenanceWindow sets the configured window. A refusal, such as
+// on the free plan, carries the API's own sentence.
+func setDatabaseMaintenanceWindow(ctx context.Context, d *schema.ResourceData, client *raff.Client) diag.Diagnostics {
+	day, hour := d.Get("maintenance_day").(int), d.Get("maintenance_hour").(int)
+	if _, _, err := client.Databases.SetMaintenanceWindow(ctx, d.Id(), &day, &hour); err != nil {
+		var apiErr *raff.ErrorResponse
+		if errors.As(err, &apiErr) && apiErr.Message != "" {
+			return diag.Diagnostics{{
+				Severity: diag.Error,
+				Summary:  "The maintenance window was not set",
+				Detail:   apiErr.Message,
+			}}
+		}
+		return diag.FromErr(err)
+	}
+	return nil
+}
+
+// setDatabaseMaintenance reads the weekly window into d. Best-effort, as
+// the window is not needed to manage the database.
+func setDatabaseMaintenance(ctx context.Context, d *schema.ResourceData, client *raff.Client) {
+	m, _, err := client.Databases.Maintenance(ctx, d.Id())
+	if err != nil {
+		return
+	}
+	d.Set("maintenance_day", raff.IntValue(m.WindowDay))
+	d.Set("maintenance_hour", raff.IntValue(m.WindowHour))
+	d.Set("maintenance_auto", raff.BoolValue(m.WindowAuto))
 }
 
 // waitForDatabasePublic holds the apply until the public address answers, so
@@ -364,6 +435,7 @@ func resourceDatabaseRead(ctx context.Context, d *schema.ResourceData, meta any)
 	d.Set("engine_version", raff.StringValue(db.EngineVersion))
 	d.Set("server_version", raff.StringValue(db.ServerVersion))
 	d.Set("upgrade_versions", databaseUpgradeVersions(db))
+	setDatabaseMaintenance(ctx, d, client)
 	d.Set("plan_id", raff.IntValue(db.PlanID))
 	d.Set("storage_gb", raff.IntValue(db.StorageGb))
 	d.Set("ha_enabled", raff.BoolValue(db.HaEnabled))
@@ -514,6 +586,16 @@ func resourceDatabaseUpdate(ctx context.Context, d *schema.ResourceData, meta an
 		}
 		if enabled {
 			waitForDatabasePublic(ctx, client, id)
+		}
+	}
+
+	// Removing the window from the configuration keeps the window that was
+	// set (no change is planned), as on raff_k8s_cluster.
+	if d.HasChanges("maintenance_day", "maintenance_hour") {
+		if diags := setDatabaseMaintenanceWindow(ctx, d, client); diags.HasError() {
+			// Keep the window from before this apply in state.
+			d.Partial(true)
+			return diags
 		}
 	}
 

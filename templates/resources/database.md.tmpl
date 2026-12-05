@@ -38,6 +38,21 @@ resource "raff_database" "orders" {
 
 `engine_version` cannot be lowered: the plan refuses it instead of replacing the database. If the database was upgraded outside Terraform (dashboard, CLI or API), set `engine_version` to the version it is on now, or leave `engine_version` out and Terraform follows the version the database has. Other engines (MySQL, Valkey, ClickHouse, Kafka) cannot change version in place; the plan refuses the change. To move one to another version, create a new `raff_database` on it and move the data.
 
-Nothing is upgraded automatically.
+Nothing is upgraded to a newer major version automatically.
+
+## Maintenance window
+
+Raff installs newer builds of the same version (security and bug fixes) in a weekly one-hour maintenance window, after a notice. Leave `maintenance_day` and `maintenance_hour` out to let Raff pick the window from the database's traffic: the plan shows no change when Raff picks it again. Set both to choose the window, in UTC:
+
+```terraform
+resource "raff_database" "orders" {
+  name             = "orders"
+  plan_id          = data.raff_database_plans.postgres.plans[1].id
+  maintenance_day  = 2 # Tuesday
+  maintenance_hour = 2 # 02:00 to 03:00 UTC
+}
+```
+
+Removing them later keeps the window that was set; to let Raff pick it again, use the dashboard, the CLI (`raff database maintenance window <database-id> --auto`) or the API. A free database cannot set the window: the apply fails with the API's reason. Postponing an update and running it now are actions, not settings: use the dashboard, the CLI or the API.
 
 {{ .SchemaMarkdown | trimspace }}

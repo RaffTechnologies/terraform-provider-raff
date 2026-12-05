@@ -63,9 +63,18 @@ func planDatabase(t *testing.T, state *terraform.InstanceState, cfg *terraform.R
 // instead of replacing the database.
 func TestDatabaseVersionChangeRefusedOnOtherEngines(t *testing.T) {
 	_, err := planDatabase(t, databaseState("mysql", "8.0"), databaseConfig("mysql", "8.4", nil))
-	want := "engine_version cannot change on a running mysql database (8.0 to 8.4). Only PostgreSQL upgrades in place. To move to another version, create a new raff_database on it and move the data."
+	want := "engine_version cannot change on a running mysql database (8.0 to 8.4). Only PostgreSQL upgrades in place. If the database changed version outside Terraform (Raff moves a database to a newer version when the older one reaches the end of its support), set engine_version = \"8.0\". To move to another version yourself, create a new raff_database on it and move the data."
 	if err == nil || err.Error() != want {
 		t.Fatalf("error %v, want %q", err, want)
+	}
+}
+
+// After Raff moved a MySQL 8.0 database to 8.4, a configuration that still
+// says 8.0 is told which version to write, and nothing is replaced.
+func TestDatabaseVersionMovedByRaffNamesTheVersionToSet(t *testing.T) {
+	_, err := planDatabase(t, databaseState("mysql", "8.4"), databaseConfig("mysql", "8.0", nil))
+	if err == nil || !strings.Contains(err.Error(), `set engine_version = "8.4"`) {
+		t.Fatalf("error %v, want the version to set", err)
 	}
 }
 

@@ -29,6 +29,9 @@ Reads an existing managed database by its short `database_id` or by `name`.
 - `host` (String)
 - `id` (String) The ID of this resource.
 - `is_free` (Boolean)
+- `maintenance_auto` (Boolean) True while Raff picks the maintenance window (always on the free plan).
+- `maintenance_day` (Number) Day of the weekly one-hour maintenance window in which Raff installs planned updates, UTC: 0 (Sunday) to 6 (Saturday).
+- `maintenance_hour` (Number) Start hour of the weekly maintenance window, 0 to 23 (UTC).
 - `password` (String, Sensitive)
 - `plan_id` (Number)
 - `port` (Number)

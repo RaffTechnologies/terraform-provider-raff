@@ -29,11 +29,13 @@ Managed database plans with pricing. Use a plan `id` as `plan_id` on `raff_datab
 
 Read-Only:
 
+- `cpu_milli` (Number)
 - `engine` (String)
 - `id` (Number)
 - `is_free_tier` (Boolean)
 - `max_connections` (Number)
 - `memory_gib` (Number)
+- `memory_mib` (Number)
 - `name` (String)
 - `price_per_hour` (Number)
 - `price_per_month` (Number)
