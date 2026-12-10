@@ -36,9 +36,22 @@ resource "raff_database" "orders" {
 }
 ```
 
-`engine_version` cannot be lowered: the plan refuses it instead of replacing the database. If the database was upgraded outside Terraform (dashboard, CLI or API), set `engine_version` to the version it is on now, or leave `engine_version` out and Terraform follows the version the database has. Other engines (MySQL, Valkey, ClickHouse, Kafka) cannot change version in place; the plan refuses the change. To move one to another version, create a new `raff_database` on it and move the data.
+`engine_version` cannot be lowered: the plan refuses it instead of replacing the database. If the database was upgraded outside Terraform (dashboard, CLI or API), set `engine_version` to the version it is on now, or leave `engine_version` out and Terraform follows the version the database has. Other engines (MySQL, ClickHouse, Kafka) cannot change version in place; the plan refuses the change. To move one to another version, create a new `raff_database` on it and move the data.
 
 Nothing is upgraded to a newer major version automatically.
+
+## Upgrading Valkey 8 to Valkey 9
+
+Raise `engine_version` from `"8"` to `"9"` and apply. The database is upgraded in place; it is never replaced. Valkey 9 adds JSON documents (the JSON commands such as `JSON.SET` and `JSON.GET`). The address, users, password and data stay the same.
+
+What happens during the apply:
+
+- A backup is taken first. Nothing changes until it is done.
+- The database restarts on Valkey 9. A single server is offline for a short moment, usually under a minute. With high availability the standby moves first, then the database switches to it once, then the other server follows.
+- If Valkey 9 cannot start on the data, the database returns to Valkey 8 by itself, unchanged. The apply fails with the reason, and the state keeps `"8"`.
+- Once the database has run on Valkey 9, it cannot return to Valkey 8 in place. If a later step does not complete, the apply fails with the reason, the database stays on Valkey 9 with all its data, and Raff completes the upgrade. The next plan reads `"9"`.
+
+Lowering `engine_version` from `"9"` to `"8"` is refused. To have a Valkey 8 database again, restore a backup from before the upgrade as a new database (dashboard or API).
 
 ## Maintenance window
 

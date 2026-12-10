@@ -54,7 +54,7 @@ func resourceDatabase() *schema.Resource {
 				Type:        schema.TypeString,
 				Optional:    true,
 				Computed:    true,
-				Description: "Engine major version from the `raff_database_engines` data source. Defaults to the latest. Raising it on a PostgreSQL database upgrades the database in place: a backup is taken first, the database is offline while it upgrades (about a minute for a small database), and it returns to its version by itself if the upgrade cannot complete. It cannot be lowered, and other engines cannot change version in place: both are refused instead of replacing the database.",
+				Description: "Engine major version from the `raff_database_engines` data source. Defaults to the latest. Raising it on a PostgreSQL or Valkey database upgrades the database in place, with a backup first. PostgreSQL is offline while it upgrades (about a minute for a small database) and returns to its version by itself if the upgrade cannot complete. Valkey 8 to 9 restarts the database on Valkey 9; once it has run on Valkey 9 it cannot return to Valkey 8 in place. It cannot be lowered, and other engines cannot change version in place: both are refused instead of replacing the database.",
 			},
 			"plan_id": {
 				Type:        schema.TypeInt,
@@ -132,18 +132,18 @@ func resourceDatabase() *schema.Resource {
 			"database_id":           {Type: schema.TypeString, Computed: true, Description: "Short database ID used in hostnames and the API."},
 			"status":                {Type: schema.TypeString, Computed: true},
 			"server_version":        {Type: schema.TypeString, Computed: true, Description: "Full version the running server reports, e.g. `18.6`. Empty until the first reading after creation."},
-			"upgrade_versions":      {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}, Description: "Major versions this database can be upgraded to, newest first. Empty when there is none."},
+			"upgrade_versions":      {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}, Description: "Major versions this database can be upgraded to, newest first (PostgreSQL and Valkey). Empty when there is none."},
 			"maintenance_auto":      {Type: schema.TypeBool, Computed: true, Description: "True while Raff picks the maintenance window (always on the free plan)."},
 			"is_free":               {Type: schema.TypeBool, Computed: true, Description: "True on the free plan. Free databases pause after 7 days without connections."},
 			"host":                  {Type: schema.TypeString, Computed: true, Description: "Private hostname, reachable inside the VPC."},
 			"port":                  {Type: schema.TypeInt, Computed: true, Description: "Private port."},
-			"public_host":           {Type: schema.TypeString, Computed: true, Description: "Public hostname (empty while public access is off)."},
-			"public_port":           {Type: schema.TypeInt, Computed: true, Description: "Public port. For PostgreSQL this is the pooled endpoint and `public_port + 1` is direct; the standard ports 6543 and 5432 also work on `public_host`."},
+			"public_host":           {Type: schema.TypeString, Computed: true, Description: "Public hostname (empty while public access is off). It can also be empty for a few minutes after public access is turned on, while the public address is being opened; it fills in on the next refresh."},
+			"public_port":           {Type: schema.TypeInt, Computed: true, Description: "Public port. For PostgreSQL this is the pooled endpoint and `public_port + 1` is direct; the standard ports 6543 and 5432 also work on `public_host`. 0 while public access is off. It can also be 0 for a few minutes after public access is turned on, while the public address is being opened; it fills in on the next refresh."},
 			"username":              {Type: schema.TypeString, Computed: true},
 			"password":              {Type: schema.TypeString, Computed: true, Sensitive: true},
 			"database_name":         {Type: schema.TypeString, Computed: true},
 			"connection_uri":        {Type: schema.TypeString, Computed: true, Sensitive: true, Description: "Private connection URI including the password (reachable inside the VPC)."},
-			"public_connection_uri": {Type: schema.TypeString, Computed: true, Sensitive: true, Description: "Public connection URI including the password (empty while public access is off)."},
+			"public_connection_uri": {Type: schema.TypeString, Computed: true, Sensitive: true, Description: "Public connection URI including the password (empty while public access is off or while the public address is being opened)."},
 			"ca_cert":               {Type: schema.TypeString, Computed: true, Description: "CA that signs the database's certificate. Kafka clients must trust it; PostgreSQL can use it with sslmode=verify-full."},
 			"monthly_price":         {Type: schema.TypeFloat, Computed: true},
 			"project_id":            {Type: schema.TypeString, Computed: true},
@@ -154,9 +154,9 @@ func resourceDatabase() *schema.Resource {
 			"read_host":                  {Type: schema.TypeString, Computed: true, Description: "Private hostname of the read address: PostgreSQL with read replicas, inside the VPC. Queries there go to the replicas and writes are refused. Empty otherwise."},
 			"read_port":                  {Type: schema.TypeInt, Computed: true, Description: "Private port of the read address (5433). 0 when there is none."},
 			"read_connection_uri":        {Type: schema.TypeString, Computed: true, Sensitive: true, Description: "Private connection URI of the read address including the password. Empty without read replicas."},
-			"public_read_host":           {Type: schema.TypeString, Computed: true, Description: "Public hostname of the read address (the `-ro` name). PostgreSQL with read replicas and public access on; empty otherwise."},
+			"public_read_host":           {Type: schema.TypeString, Computed: true, Description: "Public hostname of the read address (the `-ro` name). PostgreSQL with read replicas and public access on; empty otherwise, and while the public address is being opened."},
 			"public_read_port":           {Type: schema.TypeInt, Computed: true, Description: "Public port of the read address (5432). 0 when there is none."},
-			"public_read_connection_uri": {Type: schema.TypeString, Computed: true, Sensitive: true, Description: "Public connection URI of the read address including the password. Empty without read replicas or while public access is off."},
+			"public_read_connection_uri": {Type: schema.TypeString, Computed: true, Sensitive: true, Description: "Public connection URI of the read address including the password. Empty without read replicas, while public access is off or while the public address is being opened."},
 		},
 	}
 }
@@ -239,18 +239,33 @@ func resourceDatabaseCustomizeDiff(_ context.Context, d *schema.ResourceDiff, _ 
 }
 
 // checkDatabaseVersionChange allows only what upgrades in place: a PostgreSQL
-// moving to a newer major. Versions that are not plain numbers are left to
-// the API to judge.
+// or Valkey database moving to a newer major. Versions that are not plain
+// numbers are left to the API to judge.
 func checkDatabaseVersionChange(engine, old, current string) error {
-	if engine != "postgres" {
-		return fmt.Errorf("engine_version cannot change on a running %s database (%s to %s). Only PostgreSQL upgrades in place. If the database changed version outside Terraform (Raff moves a database to a newer version when the older one reaches the end of its support), set engine_version = %q. To move to another version yourself, create a new raff_database on it and move the data.", engine, old, current, old)
+	if engine != "postgres" && engine != "valkey" {
+		return fmt.Errorf("engine_version cannot change on a running %s database (%s to %s). Only PostgreSQL and Valkey upgrade in place. If the database changed version outside Terraform (Raff moves a database to a newer version when the older one reaches the end of its support), set engine_version = %q. To move to another version yourself, create a new raff_database on it and move the data.", engine, old, current, old)
 	}
 	o, errOld := strconv.Atoi(old)
 	n, errNew := strconv.Atoi(current)
 	if errOld == nil && errNew == nil && n < o {
-		return fmt.Errorf("engine_version cannot go from %s to %s: a database does not move to an older major version in place. If the database was upgraded outside Terraform, set engine_version = %q. To go back to %s, restore a backup from before the upgrade (dashboard or API).", old, current, old, current)
+		way := fmt.Sprintf("To go back to %s, restore a backup from before the upgrade (dashboard or API).", current)
+		if engine == "valkey" {
+			way = fmt.Sprintf("A Valkey database cannot return to %s in place. To have Valkey %s again, restore a backup from before the upgrade as a new database (dashboard or API).", current, current)
+		}
+		return fmt.Errorf("engine_version cannot go from %s to %s: a database does not move to an older major version in place. If the database was upgraded outside Terraform, set engine_version = %q. %s", old, current, old, way)
 	}
 	return nil
+}
+
+// databaseEngineName names an engine that upgrades in place in a sentence.
+func databaseEngineName(engine string) string {
+	switch engine {
+	case "postgres":
+		return "PostgreSQL"
+	case "valkey":
+		return "Valkey"
+	}
+	return engine
 }
 
 // databaseFreePlanID returns the engine's free-tier plan.
@@ -608,12 +623,13 @@ func upgradeDatabase(ctx context.Context, d *schema.ResourceData, client *raff.C
 	id := d.Id()
 	old, current := d.GetChange("engine_version")
 	version := current.(string)
+	engine := databaseEngineName(d.Get("engine").(string))
 	if _, _, err := client.Databases.Upgrade(ctx, id, version); err != nil {
 		var apiErr *raff.ErrorResponse
 		if errors.As(err, &apiErr) && apiErr.Message != "" {
 			return diag.Diagnostics{{
 				Severity: diag.Error,
-				Summary:  fmt.Sprintf("The upgrade to PostgreSQL %s was refused. The database is unchanged on PostgreSQL %s", version, old.(string)),
+				Summary:  fmt.Sprintf("The upgrade to %s %s was refused. The database is unchanged on %s %s", engine, version, engine, old.(string)),
 				Detail:   apiErr.Message,
 			}}
 		}
@@ -626,11 +642,11 @@ func upgradeDatabase(ctx context.Context, d *schema.ResourceData, client *raff.C
 		if errors.As(err, &upErr) {
 			return diag.Diagnostics{{
 				Severity: diag.Error,
-				Summary:  fmt.Sprintf("The upgrade to PostgreSQL %s did not complete", version),
+				Summary:  fmt.Sprintf("The upgrade to %s %s did not complete", engine, version),
 				Detail:   upErr.Message,
 			}}
 		}
-		return diag.Errorf("database %s did not finish its upgrade to PostgreSQL %s: %s. Run terraform refresh or plan to read the version it is on.", id, version, err)
+		return diag.Errorf("database %s did not finish its upgrade to %s %s: %s. Run terraform refresh or plan to read the version it is on.", id, engine, version, err)
 	}
 	return nil
 }

@@ -36,9 +36,22 @@ resource "raff_database" "orders" {
 }
 ```
 
-`engine_version` cannot be lowered: the plan refuses it instead of replacing the database. If the database was upgraded outside Terraform (dashboard, CLI or API), set `engine_version` to the version it is on now, or leave `engine_version` out and Terraform follows the version the database has. Other engines (MySQL, Valkey, ClickHouse, Kafka) cannot change version in place; the plan refuses the change. To move one to another version, create a new `raff_database` on it and move the data.
+`engine_version` cannot be lowered: the plan refuses it instead of replacing the database. If the database was upgraded outside Terraform (dashboard, CLI or API), set `engine_version` to the version it is on now, or leave `engine_version` out and Terraform follows the version the database has. Other engines (MySQL, ClickHouse, Kafka) cannot change version in place; the plan refuses the change. To move one to another version, create a new `raff_database` on it and move the data.
 
 Nothing is upgraded to a newer major version automatically.
+
+## Upgrading Valkey 8 to Valkey 9
+
+Raise `engine_version` from `"8"` to `"9"` and apply. The database is upgraded in place; it is never replaced. Valkey 9 adds JSON documents (the JSON commands such as `JSON.SET` and `JSON.GET`). The address, users, password and data stay the same.
+
+What happens during the apply:
+
+- A backup is taken first. Nothing changes until it is done.
+- The database restarts on Valkey 9. A single server is offline for a short moment, usually under a minute. With high availability the standby moves first, then the database switches to it once, then the other server follows.
+- If Valkey 9 cannot start on the data, the database returns to Valkey 8 by itself, unchanged. The apply fails with the reason, and the state keeps `"8"`.
+- Once the database has run on Valkey 9, it cannot return to Valkey 8 in place. If a later step does not complete, the apply fails with the reason, the database stays on Valkey 9 with all its data, and Raff completes the upgrade. The next plan reads `"9"`.
+
+Lowering `engine_version` from `"9"` to `"8"` is refused. To have a Valkey 8 database again, restore a backup from before the upgrade as a new database (dashboard or API).
 
 ## Maintenance window
 
@@ -65,7 +78,7 @@ Removing them later keeps the window that was set; to let Raff pick it again, us
 ### Optional
 
 - `engine` (String) Engine: `postgres` (default), `mysql`, `valkey`, `clickhouse` or `kafka`.
-- `engine_version` (String) Engine major version from the `raff_database_engines` data source. Defaults to the latest. Raising it on a PostgreSQL database upgrades the database in place: a backup is taken first, the database is offline while it upgrades (about a minute for a small database), and it returns to its version by itself if the upgrade cannot complete. It cannot be lowered, and other engines cannot change version in place: both are refused instead of replacing the database.
+- `engine_version` (String) Engine major version from the `raff_database_engines` data source. Defaults to the latest. Raising it on a PostgreSQL or Valkey database upgrades the database in place, with a backup first. PostgreSQL is offline while it upgrades (about a minute for a small database) and returns to its version by itself if the upgrade cannot complete. Valkey 8 to 9 restarts the database on Valkey 9; once it has run on Valkey 9 it cannot return to Valkey 8 in place. It cannot be lowered, and other engines cannot change version in place: both are refused instead of replacing the database.
 - `extensions` (Set of String) PostgreSQL only. Extensions to turn on: `vector`, `postgis`, `pg_cron`, `pg_trgm`, `pg_stat_statements`, `hstore`, `uuid-ossp`, `citext`, `ltree`, `pgcrypto` or `unaccent`. `postgis` and `pg_cron` need a database created on or after November 19, 2026. At create they are on before the database is running; adding one later turns it on in place. Removing one only stops Terraform managing it, it is never dropped.
 - `ha_enabled` (Boolean) High availability: a standby that takes over automatically on failure. Toggles in place.
 - `maintenance_day` (Number) Day of the weekly one-hour maintenance window in which Raff installs planned updates, UTC: 0 (Sunday) to 6 (Saturday). Set it with `maintenance_hour`. Leave both out to let Raff pick the window from the database's traffic. Removing them later keeps the window that was set. A free database cannot set it: Raff picks its window.
@@ -105,7 +118,7 @@ Removing them later keeps the window that was set; to let Raff pick it again, us
 - `read_port` (Number) Private port of the read address (5433). 0 when there is none.
 - `server_version` (String) Full version the running server reports, e.g. `18.6`. Empty until the first reading after creation.
 - `status` (String)
-- `upgrade_versions` (List of String) Major versions this database can be upgraded to, newest first. Empty when there is none.
+- `upgrade_versions` (List of String) Major versions this database can be upgraded to, newest first (PostgreSQL and Valkey). Empty when there is none.
 - `username` (String)
 
 <a id="nestedblock--timeouts"></a>

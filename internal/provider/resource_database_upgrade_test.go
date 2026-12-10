@@ -63,7 +63,7 @@ func planDatabase(t *testing.T, state *terraform.InstanceState, cfg *terraform.R
 // instead of replacing the database.
 func TestDatabaseVersionChangeRefusedOnOtherEngines(t *testing.T) {
 	_, err := planDatabase(t, databaseState("mysql", "8.0"), databaseConfig("mysql", "8.4", nil))
-	want := "engine_version cannot change on a running mysql database (8.0 to 8.4). Only PostgreSQL upgrades in place. If the database changed version outside Terraform (Raff moves a database to a newer version when the older one reaches the end of its support), set engine_version = \"8.0\". To move to another version yourself, create a new raff_database on it and move the data."
+	want := "engine_version cannot change on a running mysql database (8.0 to 8.4). Only PostgreSQL and Valkey upgrade in place. If the database changed version outside Terraform (Raff moves a database to a newer version when the older one reaches the end of its support), set engine_version = \"8.0\". To move to another version yourself, create a new raff_database on it and move the data."
 	if err == nil || err.Error() != want {
 		t.Fatalf("error %v, want %q", err, want)
 	}
@@ -88,6 +88,25 @@ func TestDatabaseVersionLoweringRefused(t *testing.T) {
 	}
 }
 
+// A Valkey database cannot go back to 8 in place; the way to Valkey 8 is a
+// new database from a backup taken before the upgrade.
+func TestDatabaseVersionLoweringRefusedOnValkey(t *testing.T) {
+	_, err := planDatabase(t, databaseState("valkey", "9"), databaseConfig("valkey", "8", nil))
+	want := `engine_version cannot go from 9 to 8: a database does not move to an older major version in place. If the database was upgraded outside Terraform, set engine_version = "9". A Valkey database cannot return to 8 in place. To have Valkey 8 again, restore a backup from before the upgrade as a new database (dashboard or API).`
+	if err == nil || err.Error() != want {
+		t.Fatalf("error %v, want %q", err, want)
+	}
+}
+
+// ClickHouse and Kafka still cannot change version in place.
+func TestDatabaseVersionChangeRefusedOnClickHouseAndKafka(t *testing.T) {
+	for _, engine := range []string{"clickhouse", "kafka"} {
+		if err := checkDatabaseVersionChange(engine, "1", "2"); err == nil || !strings.Contains(err.Error(), "Only PostgreSQL and Valkey upgrade in place.") {
+			t.Errorf("%s: error %v", engine, err)
+		}
+	}
+}
+
 // Versions that are not plain numbers are left to the API.
 func TestDatabaseVersionNotNumbersLeftToAPI(t *testing.T) {
 	if err := checkDatabaseVersionChange("postgres", "18", "latest"); err != nil {
@@ -109,6 +128,20 @@ func TestDatabaseVersionRaisePlansInPlace(t *testing.T) {
 	}
 	if diff.Destroy {
 		t.Fatal("raising engine_version must not destroy the database")
+	}
+}
+
+// A higher major on Valkey (8 to 9) plans an in-place update too.
+func TestDatabaseVersionRaisePlansInPlaceOnValkey(t *testing.T) {
+	diff, err := planDatabase(t, databaseState("valkey", "8"), databaseConfig("valkey", "9", nil))
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if diff == nil || diff.Attributes["engine_version"] == nil || diff.Attributes["engine_version"].New != "9" {
+		t.Fatalf("engine_version is not in the plan: %+v", diff)
+	}
+	if diff.RequiresNew() || diff.Destroy {
+		t.Fatal("raising engine_version on Valkey must not replace the database")
 	}
 }
 
