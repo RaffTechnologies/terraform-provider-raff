@@ -1,0 +1,523 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/customdiff"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	raff "github.com/rafftechnologies/raff-go"
+	"github.com/rafftechnologies/raff-go/spec"
+)
+
+// What the API uses for a health check that is left out.
+const (
+	lbCheckInterval = 2
+	lbCheckFall     = 3
+	lbCheckRise     = 2
+)
+
+func resourceLoadBalancer() *schema.Resource {
+	port := validation.IntBetween(1, 65535)
+	return &schema.Resource{
+		Description: "Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. " +
+			"Its address changes only when the load balancer is replaced, which a new `vpc_id` does.",
+		CreateContext: resourceLoadBalancerCreate,
+		ReadContext:   resourceLoadBalancerRead,
+		UpdateContext: resourceLoadBalancerUpdate,
+		DeleteContext: resourceLoadBalancerDelete,
+		Importer:      &schema.ResourceImporter{StateContext: schema.ImportStatePassthroughContext},
+		// Another size has another price: what reads them must not plan with the old ones.
+		CustomizeDiff: customdiff.All(
+			customdiff.ComputedIf("price_per_month", loadBalancerResizes),
+			customdiff.ComputedIf("max_connections", loadBalancerResizes),
+		),
+		Timeouts: &schema.ResourceTimeout{
+			Create: schema.DefaultTimeout(45 * time.Minute),
+			Update: schema.DefaultTimeout(45 * time.Minute),
+			Delete: schema.DefaultTimeout(15 * time.Minute),
+		},
+
+		Schema: map[string]*schema.Schema{
+			"name": {
+				Type:         schema.TypeString,
+				Required:     true,
+				ValidateFunc: validation.StringLenBetween(1, 64),
+				Description:  "Name, up to 64 characters.",
+			},
+			"vpc_id": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				Computed:     true,
+				ForceNew:     true,
+				ExactlyOneOf: []string{"vpc_id", "new_vpc"},
+				ValidateFunc: validation.IsUUID,
+				Description: "VPC of the load balancer and its servers. Use this or `new_vpc`, which fills it. " +
+					"A change replaces the load balancer, with a new address.",
+			},
+			"new_vpc": {
+				Type:             schema.TypeList,
+				Optional:         true,
+				MaxItems:         1,
+				DiffSuppressFunc: onlyOnCreate,
+				Description: "Creates a VPC with the load balancer and adds the servers to it while they run. It counts only when the load balancer is created, " +
+					"and a later change is ignored. Terraform does not manage this VPC: it stays after a destroy. To manage it, use a `raff_vpc` with `connect_servers`.",
+				Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+					"name": {
+						Type:         schema.TypeString,
+						Required:     true,
+						ValidateFunc: validation.StringLenBetween(1, 64),
+						Description:  "Name of the VPC. No other VPC of the account may have it.",
+					},
+					"cidr": {
+						Type:         schema.TypeString,
+						Optional:     true,
+						ValidateFunc: validation.IsCIDRNetwork(16, 28),
+						Description:  "Private IPv4 range, /16 to /28, for example `10.20.0.0/24`. Left out, a free one is picked.",
+					},
+					"project_id": {
+						Type:         schema.TypeString,
+						Optional:     true,
+						ValidateFunc: validation.IsUUID,
+						Description:  "Project of the VPC and the load balancer. Left out, it is the project of the API key, or the default project.",
+					},
+				}},
+			},
+			"size": {
+				Type:     schema.TypeString,
+				Optional: true,
+				Default:  string(spec.LoadBalancerSizeSmall),
+				ValidateFunc: validation.StringInSlice([]string{string(spec.LoadBalancerSizeSmall), string(spec.LoadBalancerSizeMedium),
+					string(spec.LoadBalancerSizeLarge)}, false),
+				Description: "`small`, `medium` or `large`: how many connections it holds open at once. Changes in place, and the address stays. " +
+					"When `billing_type` is `subscription`, a bigger one is paid for the rest of the period first.",
+			},
+			"ha_enabled": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Default:     false,
+				Description: "A backup gateway that takes over when the first one stops, for twice the price. Toggles in place.",
+			},
+			"listener": {
+				Type:        schema.TypeList,
+				Required:    true,
+				MinItems:    1,
+				MaxItems:    20,
+				Description: "A port to open. Repeat the block for more, up to 20.",
+				Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+					"port": {
+						Type:         schema.TypeInt,
+						Required:     true,
+						ValidateFunc: port,
+						Description:  "Port visitors connect to. 135, 139, 445, 5985 and 5986 are blocked on public addresses.",
+					},
+					"target_port": {
+						Type:             schema.TypeInt,
+						Optional:         true,
+						ValidateFunc:     port,
+						DiffSuppressFunc: sameTargetPort,
+						Description:      "Port on the servers. Defaults to `port`.",
+					},
+					"balance": {
+						Type:         schema.TypeString,
+						Optional:     true,
+						Default:      string(spec.LoadBalancerListenerBalanceRoundrobin),
+						ValidateFunc: validation.StringInSlice([]string{string(spec.LoadBalancerListenerBalanceRoundrobin), string(spec.LoadBalancerListenerBalanceLeastconn)}, false),
+						Description:  "`roundrobin` gives each server its turn, `leastconn` picks the one with the fewest open connections.",
+					},
+					"proxy_protocol": {
+						Type:        schema.TypeBool,
+						Optional:    true,
+						Default:     false,
+						Description: "Tell the servers the visitor's address (PROXY protocol v2). Turn it on in the servers first.",
+					},
+					"allowed_cidrs": {
+						Type:        schema.TypeSet,
+						Optional:    true,
+						MaxItems:    50,
+						Description: "IPv4 networks that may connect, for example `198.51.100.0/24`. Left out, everyone may.",
+						Elem:        &schema.Schema{Type: schema.TypeString, ValidateFunc: validateIPv4Network},
+					},
+					"health_check": {
+						Type:        schema.TypeList,
+						Optional:    true,
+						MaxItems:    1,
+						Description: "How the load balancer sees that a server works. Left out, it opens a connection every 2 seconds.",
+						Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+							"type": {
+								Type:         schema.TypeString,
+								Optional:     true,
+								Default:      string(spec.LoadBalancerHealthCheckTypeTCP),
+								ValidateFunc: validation.StringInSlice([]string{string(spec.LoadBalancerHealthCheckTypeTCP), string(spec.LoadBalancerHealthCheckTypeHTTP)}, false),
+								Description:  "`tcp` opens a connection, `http` asks for `path` and expects an answer from 200 to 399.",
+							},
+							"path": {
+								Type:             schema.TypeString,
+								Optional:         true,
+								DiffSuppressFunc: sameCheckPath,
+								Description:      "Path of an `http` check. Defaults to `/`.",
+							},
+							"interval": {
+								Type:         schema.TypeInt,
+								Optional:     true,
+								Default:      lbCheckInterval,
+								ValidateFunc: validation.IntBetween(2, 300),
+								Description:  "Seconds between two checks.",
+							},
+							"fall": {
+								Type:         schema.TypeInt,
+								Optional:     true,
+								Default:      lbCheckFall,
+								ValidateFunc: validation.IntBetween(1, 10),
+								Description:  "Failed checks in a row until a server gets no new visitors.",
+							},
+							"rise": {
+								Type:         schema.TypeInt,
+								Optional:     true,
+								Default:      lbCheckRise,
+								ValidateFunc: validation.IntBetween(1, 10),
+								Description:  "Good checks in a row until it gets visitors again.",
+							},
+						}},
+					},
+				}},
+			},
+			"server_ids": {
+				Type:          schema.TypeSet,
+				Optional:      true,
+				MaxItems:      100,
+				ConflictsWith: []string{"tag_id"},
+				Description:   "Servers (`raff_vm` IDs) that get the visitors. Use this or `tag_id`. One outside the VPC is refused without `connect_servers`.",
+				Elem:          &schema.Schema{Type: schema.TypeString, ValidateFunc: validation.IsUUID},
+			},
+			"tag_id": {
+				Type:          schema.TypeString,
+				Optional:      true,
+				ConflictsWith: []string{"server_ids"},
+				ValidateFunc:  validation.IsUUID,
+				Description:   "Every server in the VPC with this tag (`raff_tag` ID) gets the visitors, also one tagged later.",
+			},
+			"standby_region": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "Servers of this region, for example `eu-central`, get visitors only while no other server answers. Left out, every server gets its turn.",
+			},
+			"connect_servers": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Description: "Add servers that are outside the VPC to it, while they run, whenever the servers or the tag change. With `new_vpc` the first ones always join.",
+			},
+			// Computed
+			"public_ip": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "Public IPv4 address. Point your DNS record here.",
+			},
+			"status": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "`creating`, `active`, `updating`, `failed` or `deleting`.",
+			},
+			"region": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "Region, the same as the VPC's.",
+			},
+			"project_id": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "Project, the same as the VPC's.",
+			},
+			"account_id": {
+				Type:     schema.TypeString,
+				Computed: true,
+			},
+			"max_connections": {
+				Type:        schema.TypeInt,
+				Computed:    true,
+				Description: "Connections it holds open at the same time.",
+			},
+			"price_per_month": {
+				Type:        schema.TypeFloat,
+				Computed:    true,
+				Description: "Monthly price in USD.",
+			},
+			"billing_type": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "`payg` or `subscription`, as it was ordered.",
+			},
+			"created_at": {
+				Type:     schema.TypeString,
+				Computed: true,
+			},
+		},
+	}
+}
+
+// onlyOnCreate ignores a block once the load balancer exists, also one that was imported.
+func onlyOnCreate(_, _, _ string, d *schema.ResourceData) bool { return d.Id() != "" }
+
+func loadBalancerResizes(_ context.Context, d *schema.ResourceDiff, _ any) bool {
+	return d.Id() != "" && d.HasChanges("size", "ha_enabled")
+}
+
+// sameTargetPort: a target_port that is left out is the port itself.
+func sameTargetPort(k, old, new string, d *schema.ResourceData) bool {
+	port := strconv.Itoa(d.Get(strings.TrimSuffix(k, "target_port") + "port").(int))
+	return targetPortOr(old, port) == targetPortOr(new, port)
+}
+
+func targetPortOr(v, port string) string {
+	if v == "" || v == "0" {
+		return port
+	}
+	return v
+}
+
+// sameCheckPath: an http check with no path asks for "/".
+func sameCheckPath(k, old, new string, d *schema.ResourceData) bool {
+	return d.Get(strings.TrimSuffix(k, "path")+"type").(string) == string(spec.LoadBalancerHealthCheckTypeHTTP) && old == "/" && new == ""
+}
+
+// validateIPv4Network wants the form the API gives back, so that a plan shows no change that is none.
+func validateIPv4Network(v any, k string) ([]string, []error) {
+	p, err := netip.ParsePrefix(v.(string))
+	if err != nil || !p.Addr().Is4() {
+		return nil, []error{fmt.Errorf("%s: %q is not an IPv4 network; write 198.51.100.0/24, or 198.51.100.7/32 for one address", k, v)}
+	}
+	if want := p.Masked().String(); want != v.(string) {
+		return nil, []error{fmt.Errorf("%s: write %q as %q", k, v, want)}
+	}
+	return nil, nil
+}
+
+func resourceLoadBalancerCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	client := meta.(*raff.Client)
+	targets, err := expandLBTargets(d)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	size := raff.LoadBalancerSize(d.Get("size").(string))
+	req := &raff.CreateLoadBalancerRequest{Name: d.Get("name").(string), Listeners: expandLBListeners(d.Get("listener").([]any)), Targets: targets,
+		Size: &size, HaEnabled: raff.Bool(d.Get("ha_enabled").(bool))}
+	if d.Get("connect_servers").(bool) {
+		req.ConnectServers = raff.Bool(true)
+	}
+	if req.NewVpc, err = expandLBNewVPC(d.Get("new_vpc").([]any)); err != nil {
+		return diag.FromErr(err)
+	}
+	if req.NewVpc == nil {
+		vpcID, err := uuid.Parse(d.Get("vpc_id").(string))
+		if err != nil {
+			return diag.Errorf("vpc_id: %s", err)
+		}
+		req.VpcID = &vpcID
+	}
+	lb, _, err := client.LoadBalancers.Create(ctx, req)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	d.SetId(lb.ID.String())
+	return waitForLoadBalancer(ctx, d, client, schema.TimeoutCreate)
+}
+
+// waitForLoadBalancer waits until the settings run, then saves what the API says.
+func waitForLoadBalancer(ctx context.Context, d *schema.ResourceData, client *raff.Client, timeout string) diag.Diagnostics {
+	waitCtx, cancel := context.WithTimeout(ctx, d.Timeout(timeout))
+	defer cancel()
+	lb, err := client.LoadBalancers.WaitForActive(waitCtx, d.Id())
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	diags := setLoadBalancerState(d, lb)
+	if why := raff.StringValue(lb.StatusDetail); why != "" {
+		// It runs, but a server could not join the VPC. The next plan shows that server again.
+		diags = append(diags, diag.Diagnostic{Severity: diag.Warning, Summary: fmt.Sprintf("Load balancer %s runs without one of its servers", lb.Name), Detail: why})
+	}
+	return diags
+}
+
+func resourceLoadBalancerRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	lb, _, err := meta.(*raff.Client).LoadBalancers.Get(ctx, d.Id())
+	if isNotFound(err) || (err == nil && lb.Status == "deleting") {
+		d.SetId("")
+		return nil
+	}
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	return setLoadBalancerState(d, lb)
+}
+
+func resourceLoadBalancerUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	client := meta.(*raff.Client)
+	// Only what changed: the API checks every server it is sent, also one that left the VPC since.
+	req := &raff.UpdateLoadBalancerRequest{}
+	if d.HasChange("name") {
+		req.Name = raff.String(d.Get("name").(string))
+	}
+	if d.HasChange("listener") {
+		listeners := expandLBListeners(d.Get("listener").([]any))
+		req.Listeners = &listeners
+	}
+	connect := d.Get("connect_servers").(bool)
+	if d.HasChanges("server_ids", "tag_id", "standby_region") || connect && d.HasChange("connect_servers") {
+		targets, err := expandLBTargets(d)
+		if err != nil {
+			return diag.FromErr(err)
+		}
+		req.Targets = targets
+		if connect {
+			req.ConnectServers = raff.Bool(true)
+		}
+	}
+	if d.HasChange("size") {
+		size := raff.LoadBalancerSize(d.Get("size").(string))
+		req.Size = &size
+	}
+	if d.HasChange("ha_enabled") {
+		req.HaEnabled = raff.Bool(d.Get("ha_enabled").(bool))
+	}
+	if *req == (raff.UpdateLoadBalancerRequest{}) {
+		return resourceLoadBalancerRead(ctx, d, meta) // connect_servers was taken out: nothing to tell the API
+	}
+	if _, _, err := client.LoadBalancers.Update(ctx, d.Id(), req); err != nil {
+		d.Partial(true) // the state keeps what runs, so the next plan shows the change again
+		return diag.FromErr(err)
+	}
+	return waitForLoadBalancer(ctx, d, client, schema.TimeoutUpdate)
+}
+
+func resourceLoadBalancerDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	client := meta.(*raff.Client)
+	if _, err := client.LoadBalancers.Delete(ctx, d.Id()); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return diag.FromErr(err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, d.Timeout(schema.TimeoutDelete))
+	defer cancel()
+	// The VPC and its addresses are free only when it is gone.
+	if err := client.LoadBalancers.WaitForDeleted(waitCtx, d.Id()); err != nil {
+		return diag.Errorf("load balancer %s is still being deleted: %s", d.Id(), err)
+	}
+	return nil
+}
+
+func isNotFound(err error) bool {
+	var refused *raff.ErrorResponse
+	return errors.As(err, &refused) && refused.StatusCode == http.StatusNotFound
+}
+
+// expandLBTargets always answers a value: an empty one removes every server.
+func expandLBTargets(d *schema.ResourceData) (*raff.LoadBalancerTargets, error) {
+	targets := &raff.LoadBalancerTargets{}
+	if r := d.Get("standby_region").(string); r != "" {
+		targets.StandbyRegion = raff.String(r)
+	}
+	if tag := d.Get("tag_id").(string); tag != "" {
+		targets.TagID = raff.String(tag)
+		return targets, nil
+	}
+	ids := []uuid.UUID{}
+	for _, v := range d.Get("server_ids").(*schema.Set).List() {
+		id, err := uuid.Parse(v.(string))
+		if err != nil {
+			return nil, fmt.Errorf("server_ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	targets.ServerIds = &ids
+	return targets, nil
+}
+
+func expandLBNewVPC(blocks []any) (*raff.LoadBalancerNewVPC, error) {
+	if len(blocks) == 0 || blocks[0] == nil {
+		return nil, nil
+	}
+	m := blocks[0].(map[string]any)
+	vpc := &raff.LoadBalancerNewVPC{Name: m["name"].(string)}
+	if cidr := m["cidr"].(string); cidr != "" {
+		vpc.Cidr = raff.String(cidr)
+	}
+	if p := m["project_id"].(string); p != "" {
+		id, err := uuid.Parse(p)
+		if err != nil {
+			return nil, fmt.Errorf("new_vpc: project_id: %w", err)
+		}
+		vpc.ProjectID = &id
+	}
+	return vpc, nil
+}
+
+func expandLBListeners(blocks []any) []raff.LoadBalancerListener {
+	out := make([]raff.LoadBalancerListener, 0, len(blocks))
+	for _, b := range blocks {
+		m := b.(map[string]any)
+		balance := spec.LoadBalancerListenerBalance(m["balance"].(string))
+		cidrs := []string{}
+		for _, c := range m["allowed_cidrs"].(*schema.Set).List() {
+			cidrs = append(cidrs, c.(string))
+		}
+		l := raff.LoadBalancerListener{Port: m["port"].(int), Balance: &balance, ProxyProtocol: raff.Bool(m["proxy_protocol"].(bool)), AllowedCidrs: &cidrs}
+		if t := m["target_port"].(int); t != 0 {
+			l.TargetPort = raff.Int(t)
+		}
+		if checks := m["health_check"].([]any); len(checks) == 1 && checks[0] != nil {
+			c := checks[0].(map[string]any)
+			kind := spec.LoadBalancerHealthCheckType(c["type"].(string))
+			h := &raff.LoadBalancerHealthCheck{Type: &kind, IntervalS: raff.Int(c["interval"].(int)), Fall: raff.Int(c["fall"].(int)), Rise: raff.Int(c["rise"].(int))}
+			if p := c["path"].(string); p != "" {
+				h.Path = raff.String(p)
+			}
+			l.HealthCheck = h
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func setLoadBalancerState(d *schema.ResourceData, lb *raff.LoadBalancer) diag.Diagnostics {
+	values := loadBalancerToMap(lb)
+	delete(values, "id")
+	listeners := values["listener"].([]map[string]any)
+	for i, l := range listeners {
+		// The API always names a check. One that is the default and that nobody wrote stays out of the state.
+		had := d.Get(fmt.Sprintf("listener.%d.health_check.#", i)).(int) > 0
+		if !had && isDefaultCheck(lb.Listeners[i].HealthCheck) {
+			delete(l, "health_check")
+		}
+	}
+	for _, k := range []string{"vpc_name", "price_per_hour", "connections", "gateways_online", "connecting_server_ids", "updated_at", "status_detail"} {
+		delete(values, k) // they change by themselves, or a data source has them
+	}
+	for k, v := range values {
+		if err := d.Set(k, v); err != nil {
+			return diag.Errorf("%s: %s", k, err)
+		}
+	}
+	return nil
+}
+
+func isDefaultCheck(h *raff.LoadBalancerHealthCheck) bool {
+	return h == nil || (h.Type == nil || *h.Type == spec.LoadBalancerHealthCheckTypeTCP) && intOr(h.IntervalS, lbCheckInterval) == lbCheckInterval &&
+		intOr(h.Fall, lbCheckFall) == lbCheckFall && intOr(h.Rise, lbCheckRise) == lbCheckRise
+}
+
+func intOr(p *int, def int) int {
+	if p == nil {
+		return def
+	}
+	return *p
+}

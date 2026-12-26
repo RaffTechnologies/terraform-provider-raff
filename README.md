@@ -110,6 +110,7 @@ resource "raff_backup_schedule" "nightly" {
 | Compute | `raff_backup` | One-shot VM backup. ForceNew on every field — backups are immutable once captured. |
 | Compute | `raff_backup_schedule` | Recurring backup policy. Manages its own retention; don't manage backups it creates via `raff_backup`. |
 | Networking | `raff_vpc` | Virtual private cloud |
+| Networking | `raff_load_balancer` | One public address for several servers of a VPC, picked one by one or by tag |
 | Networking | `raff_ip` | Reserved floating IP |
 | Networking | `raff_security_group` | Firewall ruleset |
 | Identity | `raff_project` | Project |
