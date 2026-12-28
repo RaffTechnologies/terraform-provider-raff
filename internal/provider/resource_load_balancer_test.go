@@ -345,6 +345,28 @@ func TestLoadBalancerConnectServers(t *testing.T) {
 }
 
 // An http check with no path asks for "/", and that is no change. One taken out goes back to the default.
+func TestLoadBalancerRegion(t *testing.T) {
+	api := &fakeLoadBalancerAPI{}
+	port := []any{map[string]any{"port": 80}}
+	left := lbConfig(port, nil)
+	state, _, problem := api.apply(t, nil, left)
+	if problem != "" || strings.Contains(api.calls[0], `"region"`) {
+		t.Fatalf("left out: %s %s", problem, api.calls[0])
+	}
+	if _, changed, _ := api.apply(t, state, left); changed {
+		t.Error("left out plans a change")
+	}
+	if !resourceLoadBalancer().Schema["region"].ForceNew {
+		t.Error("a new region must replace the load balancer")
+	}
+
+	api = &fakeLoadBalancerAPI{}
+	_, _, problem = api.apply(t, nil, lbConfig(port, map[string]any{"region": "eu-central"}))
+	if problem != "" || !strings.Contains(api.calls[0], `"region":"eu-central"`) {
+		t.Errorf("given: %s %s", problem, api.calls[0])
+	}
+}
+
 func TestLoadBalancerHealthCheck(t *testing.T) {
 	api := &fakeLoadBalancerAPI{}
 	cfg := lbConfig([]any{map[string]any{"port": 80, "health_check": []any{map[string]any{"type": "http"}}}}, nil)

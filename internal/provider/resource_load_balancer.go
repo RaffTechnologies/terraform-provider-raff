@@ -30,7 +30,7 @@ func resourceLoadBalancer() *schema.Resource {
 	port := validation.IntBetween(1, 65535)
 	return &schema.Resource{
 		Description: "Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. " +
-			"Its address changes only when the load balancer is replaced, which a new `vpc_id` does.",
+			"Its address changes only when the load balancer is replaced, which a new `vpc_id` or `region` does.",
 		CreateContext: resourceLoadBalancerCreate,
 		ReadContext:   resourceLoadBalancerRead,
 		UpdateContext: resourceLoadBalancerUpdate,
@@ -91,6 +91,14 @@ func resourceLoadBalancer() *schema.Resource {
 						Description:  "Project of the VPC and the load balancer. Left out, it is the project of the API key, or the default project.",
 					},
 				}},
+			},
+			"region": {
+				Type:     schema.TypeString,
+				Optional: true,
+				Computed: true,
+				ForceNew: true,
+				Description: "Where the load balancer runs, for example `us-east` or `eu-central`. Left out, it goes where most of its servers are. " +
+					"A change replaces the load balancer, with a new address.",
 			},
 			"size": {
 				Type:     schema.TypeString,
@@ -227,11 +235,6 @@ func resourceLoadBalancer() *schema.Resource {
 				Computed:    true,
 				Description: "`creating`, `active`, `updating`, `failed` or `deleting`.",
 			},
-			"region": {
-				Type:        schema.TypeString,
-				Computed:    true,
-				Description: "Region, the same as the VPC's.",
-			},
 			"project_id": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -312,6 +315,9 @@ func resourceLoadBalancerCreate(ctx context.Context, d *schema.ResourceData, met
 		Size: &size, HaEnabled: raff.Bool(d.Get("ha_enabled").(bool))}
 	if d.Get("connect_servers").(bool) {
 		req.ConnectServers = raff.Bool(true)
+	}
+	if region := d.Get("region").(string); region != "" {
+		req.Region = raff.String(region)
 	}
 	if req.NewVpc, err = expandLBNewVPC(d.Get("new_vpc").([]any)); err != nil {
 		return diag.FromErr(err)

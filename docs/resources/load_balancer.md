@@ -3,12 +3,12 @@
 page_title: "raff_load_balancer Resource - terraform-provider-raff"
 subcategory: ""
 description: |-
-  Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. Its address changes only when the load balancer is replaced, which a new vpc_id does.
+  Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. Its address changes only when the load balancer is replaced, which a new vpc_id or region does.
 ---
 
 # raff_load_balancer (Resource)
 
-Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. Its address changes only when the load balancer is replaced, which a new `vpc_id` does.
+Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. Its address changes only when the load balancer is replaced, which a new `vpc_id` or `region` does.
 
 ## Example Usage
 
@@ -115,6 +115,7 @@ resource "raff_load_balancer" "shop" {
 - `connect_servers` (Boolean) Add servers that are outside the VPC to it, while they run, whenever the servers or the tag change. With `new_vpc` the first ones always join.
 - `ha_enabled` (Boolean) A backup gateway that takes over when the first one stops, for twice the price. Toggles in place.
 - `new_vpc` (Block List, Max: 1) Creates a VPC with the load balancer and adds the servers to it while they run. It counts only when the load balancer is created, and a later change is ignored. Terraform does not manage this VPC: it stays after a destroy. To manage it, use a `raff_vpc` with `connect_servers`. (see [below for nested schema](#nestedblock--new_vpc))
+- `region` (String) Where the load balancer runs, for example `us-east` or `eu-central`. Left out, it goes where most of its servers are. A change replaces the load balancer, with a new address.
 - `server_ids` (Set of String) Servers (`raff_vm` IDs) that get the visitors. Use this or `tag_id`. One outside the VPC is refused without `connect_servers`.
 - `size` (String) `small`, `medium` or `large`: how many connections it holds open at once. Changes in place, and the address stays. When `billing_type` is `subscription`, a bigger one is paid for the rest of the period first.
 - `standby_region` (String) Servers of this region, for example `eu-central`, get visitors only while no other server answers. Left out, every server gets its turn.
@@ -132,7 +133,6 @@ resource "raff_load_balancer" "shop" {
 - `price_per_month` (Number) Monthly price in USD.
 - `project_id` (String) Project, the same as the VPC's.
 - `public_ip` (String) Public IPv4 address. Point your DNS record here.
-- `region` (String) Region, the same as the VPC's.
 - `status` (String) `creating`, `active`, `updating`, `failed` or `deleting`.
 
 <a id="nestedblock--listener"></a>
