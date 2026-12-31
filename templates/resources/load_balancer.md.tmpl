@@ -12,7 +12,31 @@ description: |-
 
 ## Example Usage
 
-### A website on two servers
+### A website with free HTTPS certificates
+
+The load balancer makes a certificate for each domain and renews it. Your servers get plain HTTP on port 80. Point each domain at `public_ip` with an A record: the HTTPS port opens with the first certificate. Port 80 needs no `listener`, it opens by itself and sends visitors to HTTPS.
+
+```terraform
+resource "raff_load_balancer" "shop" {
+  name       = "shop-lb"
+  vpc_id     = raff_vpc.shop.id
+  server_ids = raff_vm.web[*].id
+  domains    = ["example.com", "www.example.com"]
+
+  listener {
+    port     = 443
+    protocol = "https"
+    sticky   = true
+
+    rule {
+      path        = "/api"
+      target_port = 8080
+    }
+  }
+}
+```
+
+### A website whose servers hold the certificate
 
 ```terraform
 resource "raff_vpc" "shop" {

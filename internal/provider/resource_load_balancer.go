@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -128,12 +130,21 @@ func resourceLoadBalancer() *schema.Resource {
 						ValidateFunc: port,
 						Description:  "Port visitors connect to. 135, 139, 445, 5985 and 5986 are blocked on public addresses.",
 					},
+					"protocol": {
+						Type:     schema.TypeString,
+						Optional: true,
+						Default:  string(spec.LoadBalancerListenerProtocolTCP),
+						ValidateFunc: validation.StringInSlice([]string{string(spec.LoadBalancerListenerProtocolTCP), string(spec.LoadBalancerListenerProtocolHTTP),
+							string(spec.LoadBalancerListenerProtocolHTTPS)}, false),
+						Description: "`tcp` passes everything on as it is, so the servers hold the certificate. `http` reads each request, for `sticky` and `rule`. " +
+							"`https` does the same with a free certificate for each of `domains`, and the servers get plain HTTP. Next to an `https` port, port 80 must be `http` or left out.",
+					},
 					"target_port": {
 						Type:             schema.TypeInt,
 						Optional:         true,
 						ValidateFunc:     port,
 						DiffSuppressFunc: sameTargetPort,
-						Description:      "Port on the servers. Defaults to `port`.",
+						Description:      "Port on the servers. Defaults to `port`, or to 80 when `protocol` is `https`.",
 					},
 					"balance": {
 						Type:         schema.TypeString,
@@ -146,7 +157,45 @@ func resourceLoadBalancer() *schema.Resource {
 						Type:        schema.TypeBool,
 						Optional:    true,
 						Default:     false,
-						Description: "Tell the servers the visitor's address (PROXY protocol v2). Turn it on in the servers first.",
+						Description: "Tell the servers the visitor's address (PROXY protocol v2). Turn it on in the servers first. Only for `tcp`: with `http` and `https` the address is in `X-Forwarded-For`.",
+					},
+					"sticky": {
+						Type:        schema.TypeBool,
+						Optional:    true,
+						Default:     false,
+						Description: "Keep a visitor on the same server, with a cookie. Only for `http` and `https`.",
+					},
+					"rule": {
+						Type:        schema.TypeList,
+						Optional:    true,
+						MaxItems:    20,
+						Description: "Sends a domain, a path or both to another port or to other servers. The first one that fits wins, and everything else goes to the load balancer's servers. Only for `http` and `https`.",
+						Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+							"domain": {
+								Type:         schema.TypeString,
+								Optional:     true,
+								ValidateFunc: validateLBDomain,
+								Description:  "The domain a visitor asks for. Left out, any. On an `https` port it must be one of `domains`.",
+							},
+							"path": {
+								Type:         schema.TypeString,
+								Optional:     true,
+								ValidateFunc: validation.StringMatch(lbRulePathRe, "write a path like /api, with no slash at the end"),
+								Description:  "The start of the path. `/api` also means `/api/users`, but not `/apis`. Left out, any.",
+							},
+							"target_port": {
+								Type:         schema.TypeInt,
+								Optional:     true,
+								ValidateFunc: port,
+								Description:  "Port on the servers. Defaults to the `target_port` of the listener.",
+							},
+							"server_ids": {
+								Type:        schema.TypeSet,
+								Optional:    true,
+								Description: "Servers in the VPC that answer these visitors. Left out, the load balancer's own.",
+								Elem:        &schema.Schema{Type: schema.TypeString, ValidateFunc: validation.IsUUID},
+							},
+						}},
 					},
 					"allowed_cidrs": {
 						Type:        schema.TypeSet,
@@ -198,6 +247,14 @@ func resourceLoadBalancer() *schema.Resource {
 						}},
 					},
 				}},
+			},
+			"domains": {
+				Type:     schema.TypeSet,
+				Optional: true,
+				MaxItems: 50,
+				Description: "Domains that get a free certificate for the `https` ports, each one by itself. Point each at `public_ip` with an A record: the certificate is made after that, and Terraform does not wait for it. " +
+					"The `raff_load_balancer` data source shows how far each one is.",
+				Elem: &schema.Schema{Type: schema.TypeString, ValidateFunc: validateLBDomain},
 			},
 			"server_ids": {
 				Type:          schema.TypeSet,
@@ -274,9 +331,13 @@ func loadBalancerResizes(_ context.Context, d *schema.ResourceDiff, _ any) bool 
 	return d.Id() != "" && d.HasChanges("size", "ha_enabled")
 }
 
-// sameTargetPort: a target_port that is left out is the port itself.
+// sameTargetPort: a target_port that is left out is the port itself, and 80 for https.
 func sameTargetPort(k, old, new string, d *schema.ResourceData) bool {
-	port := strconv.Itoa(d.Get(strings.TrimSuffix(k, "target_port") + "port").(int))
+	listener := strings.TrimSuffix(k, "target_port")
+	port := strconv.Itoa(d.Get(listener + "port").(int))
+	if d.Get(listener+"protocol").(string) == string(spec.LoadBalancerListenerProtocolHTTPS) {
+		port = "80"
+	}
 	return targetPortOr(old, port) == targetPortOr(new, port)
 }
 
@@ -290,6 +351,19 @@ func targetPortOr(v, port string) string {
 // sameCheckPath: an http check with no path asks for "/".
 func sameCheckPath(k, old, new string, d *schema.ResourceData) bool {
 	return d.Get(strings.TrimSuffix(k, "path")+"type").(string) == string(spec.LoadBalancerHealthCheckTypeHTTP) && old == "/" && new == ""
+}
+
+var (
+	lbDomainRe   = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$`)
+	lbRulePathRe = regexp.MustCompile(`^/[^\s]*[^/\s]$`)
+)
+
+// validateLBDomain wants the form the API gives back, as validateIPv4Network does.
+func validateLBDomain(v any, k string) ([]string, []error) {
+	if d := v.(string); !lbDomainRe.MatchString(d) {
+		return nil, []error{fmt.Errorf("%s: %q is not a domain; write every name by itself in lower case, for example shop.example.com, and one with other letters in its xn-- form", k, d)}
+	}
+	return nil, nil
 }
 
 // validateIPv4Network wants the form the API gives back, so that a plan shows no change that is none.
@@ -313,6 +387,9 @@ func resourceLoadBalancerCreate(ctx context.Context, d *schema.ResourceData, met
 	size := raff.LoadBalancerSize(d.Get("size").(string))
 	req := &raff.CreateLoadBalancerRequest{Name: d.Get("name").(string), Listeners: expandLBListeners(d.Get("listener").([]any)), Targets: targets,
 		Size: &size, HaEnabled: raff.Bool(d.Get("ha_enabled").(bool))}
+	if domains := stringSet(d.Get("domains")); len(domains) > 0 {
+		req.Domains = &domains
+	}
 	if d.Get("connect_servers").(bool) {
 		req.ConnectServers = raff.Bool(true)
 	}
@@ -376,6 +453,10 @@ func resourceLoadBalancerUpdate(ctx context.Context, d *schema.ResourceData, met
 		listeners := expandLBListeners(d.Get("listener").([]any))
 		req.Listeners = &listeners
 	}
+	if d.HasChange("domains") {
+		domains := stringSet(d.Get("domains"))
+		req.Domains = &domains
+	}
 	connect := d.Get("connect_servers").(bool)
 	if d.HasChanges("server_ids", "tag_id", "standby_region") || connect && d.HasChange("connect_servers") {
 		targets, err := expandLBTargets(d)
@@ -386,6 +467,9 @@ func resourceLoadBalancerUpdate(ctx context.Context, d *schema.ResourceData, met
 		if connect {
 			req.ConnectServers = raff.Bool(true)
 		}
+	}
+	if connect && req.Listeners != nil && slices.ContainsFunc(*req.Listeners, rulesNameServers) {
+		req.ConnectServers = raff.Bool(true) // a rule may name one from outside the VPC too
 	}
 	if d.HasChange("size") {
 		size := raff.LoadBalancerSize(d.Get("size").(string))
@@ -467,16 +551,57 @@ func expandLBNewVPC(blocks []any) (*raff.LoadBalancerNewVPC, error) {
 	return vpc, nil
 }
 
+// stringSet is never nil: an empty list removes everything.
+func stringSet(v any) []string {
+	out := []string{}
+	for _, s := range v.(*schema.Set).List() {
+		out = append(out, s.(string))
+	}
+	return out
+}
+
+func rulesNameServers(l raff.LoadBalancerListener) bool {
+	return l.Rules != nil && slices.ContainsFunc(*l.Rules, func(r raff.LoadBalancerRule) bool { return r.ServerIds != nil })
+}
+
+func expandLBRules(blocks []any) *[]raff.LoadBalancerRule {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]raff.LoadBalancerRule, 0, len(blocks))
+	for _, b := range blocks {
+		var r raff.LoadBalancerRule
+		m, _ := b.(map[string]any) // nil for an empty block: the API says what it needs
+		if v, _ := m["domain"].(string); v != "" {
+			r.Domain = raff.String(v)
+		}
+		if v, _ := m["path"].(string); v != "" {
+			r.Path = raff.String(v)
+		}
+		if v, _ := m["target_port"].(int); v != 0 {
+			r.TargetPort = raff.Int(v)
+		}
+		if set, ok := m["server_ids"].(*schema.Set); ok && set.Len() > 0 {
+			ids := []uuid.UUID{}
+			for _, v := range stringSet(set) {
+				ids = append(ids, uuid.MustParse(v)) // validated in the schema
+			}
+			r.ServerIds = &ids
+		}
+		out = append(out, r)
+	}
+	return &out
+}
+
 func expandLBListeners(blocks []any) []raff.LoadBalancerListener {
 	out := make([]raff.LoadBalancerListener, 0, len(blocks))
 	for _, b := range blocks {
 		m := b.(map[string]any)
 		balance := spec.LoadBalancerListenerBalance(m["balance"].(string))
-		cidrs := []string{}
-		for _, c := range m["allowed_cidrs"].(*schema.Set).List() {
-			cidrs = append(cidrs, c.(string))
-		}
-		l := raff.LoadBalancerListener{Port: m["port"].(int), Balance: &balance, ProxyProtocol: raff.Bool(m["proxy_protocol"].(bool)), AllowedCidrs: &cidrs}
+		protocol := spec.LoadBalancerListenerProtocol(m["protocol"].(string))
+		cidrs := stringSet(m["allowed_cidrs"])
+		l := raff.LoadBalancerListener{Port: m["port"].(int), Protocol: &protocol, Balance: &balance, ProxyProtocol: raff.Bool(m["proxy_protocol"].(bool)), AllowedCidrs: &cidrs,
+			Sticky: raff.Bool(m["sticky"].(bool)), Rules: expandLBRules(m["rule"].([]any))}
 		if t := m["target_port"].(int); t != 0 {
 			l.TargetPort = raff.Int(t)
 		}
@@ -504,8 +629,14 @@ func setLoadBalancerState(d *schema.ResourceData, lb *raff.LoadBalancer) diag.Di
 		if !had && isDefaultCheck(lb.Listeners[i].HealthCheck) {
 			delete(l, "health_check")
 		}
+		for j, r := range l["rule"].([]map[string]any) {
+			// The same for a rule's port that is the listener's: written down, it would not follow a change of that one.
+			if d.Get(fmt.Sprintf("listener.%d.rule.%d.target_port", i, j)).(int) == 0 && r["target_port"] == l["target_port"] {
+				delete(r, "target_port")
+			}
+		}
 	}
-	for _, k := range []string{"vpc_name", "price_per_hour", "connections", "gateways_online", "connecting_server_ids", "updated_at", "status_detail"} {
+	for _, k := range []string{"domain_states", "vpc_name", "price_per_hour", "connections", "gateways_online", "connecting_server_ids", "updated_at", "status_detail"} {
 		delete(values, k) // they change by themselves, or a data source has them
 	}
 	for k, v := range values {

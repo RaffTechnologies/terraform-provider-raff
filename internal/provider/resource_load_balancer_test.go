@@ -40,6 +40,15 @@ func (f *fakeLoadBalancerAPI) take(body map[string]any) {
 			l := raw.(map[string]any)
 			if l["target_port"] == nil {
 				l["target_port"] = l["port"]
+				if l["protocol"] == "https" {
+					l["target_port"] = float64(80)
+				}
+			}
+			rules, _ := l["rules"].([]any)
+			for _, raw := range rules {
+				if r := raw.(map[string]any); r["target_port"] == nil {
+					r["target_port"] = l["target_port"]
+				}
 			}
 			h, _ := l["health_check"].(map[string]any)
 			if h == nil {
@@ -55,7 +64,7 @@ func (f *fakeLoadBalancerAPI) take(body map[string]any) {
 	if v, ok := body["targets"]; ok {
 		f.lb["targets"] = v
 	}
-	for _, k := range []string{"size", "ha_enabled"} {
+	for _, k := range []string{"size", "ha_enabled", "domains"} {
 		if v, ok := body[k]; ok {
 			f.lb[k] = v
 		}
@@ -364,6 +373,96 @@ func TestLoadBalancerRegion(t *testing.T) {
 	_, _, problem = api.apply(t, nil, lbConfig(port, map[string]any{"region": "eu-central"}))
 	if problem != "" || !strings.Contains(api.calls[0], `"region":"eu-central"`) {
 		t.Errorf("given: %s %s", problem, api.calls[0])
+	}
+}
+
+func TestLoadBalancerHTTPS(t *testing.T) {
+	api := &fakeLoadBalancerAPI{}
+	tcp := lbConfig([]any{map[string]any{"port": 443}}, nil)
+	state, _, problem := api.apply(t, nil, tcp)
+	if problem != "" || strings.Contains(api.calls[0], "domains") || !strings.Contains(api.calls[0], `"protocol":"tcp"`) {
+		t.Fatalf("tcp: %s %s", problem, api.calls[0])
+	}
+
+	// HTTPS on: the servers' 443 does not stay, they get plain HTTP on 80.
+	rules := func(target any) []any {
+		api := map[string]any{"path": "/api", "server_ids": []any{lbTestTwo}}
+		if target != nil {
+			api["target_port"] = target
+		}
+		return []any{api, map[string]any{"domain": "admin.example.com", "target_port": 9000}}
+	}
+	https := func(more map[string]any) map[string]any {
+		l := map[string]any{"port": 443, "protocol": "https", "sticky": true, "rule": rules(nil)}
+		for k, v := range more {
+			l[k] = v
+		}
+		return lbConfig([]any{l}, map[string]any{"domains": []any{"example.com", "admin.example.com"}})
+	}
+	on := https(nil)
+	state, _, problem = api.apply(t, state, on)
+	last := api.calls[len(api.calls)-1]
+	if problem != "" || strings.Contains(last, `"target_port":443`) || !strings.Contains(last, `"domains":["admin.example.com","example.com"]`) ||
+		!strings.Contains(last, `"rules":[{"path":"/api","server_ids":["`+lbTestTwo+`"]},{"domain":"admin.example.com","target_port":9000}]`) || !strings.Contains(last, `"sticky":true`) {
+		t.Errorf("on: %s %s", problem, last)
+	}
+	if state.Attributes["listener.0.target_port"] != "80" {
+		t.Errorf("target_port: %s", state.Attributes["listener.0.target_port"])
+	}
+	if _, changed, _ := api.apply(t, state, on); changed {
+		t.Error("the same configuration plans a change")
+	}
+
+	// A rule with no port of its own follows the listener's.
+	state, _, problem = api.apply(t, state, https(map[string]any{"target_port": 8080}))
+	if last = api.calls[len(api.calls)-1]; problem != "" || !strings.Contains(last, `"target_port":8080}]`) || strings.Contains(last, `"target_port":80,`) || !strings.Contains(last, `{"path":"/api","server_ids":["`+lbTestTwo+`"]}`) {
+		t.Errorf("follows: %s %s", problem, last)
+	}
+	same := https(map[string]any{"target_port": 8080, "rule": rules(8080)})
+	state, _, _ = api.apply(t, state, same)
+	if _, changed, _ := api.apply(t, state, same); changed {
+		t.Error("a rule's port that is written down plans a change")
+	}
+
+	// Off again: the domains go too.
+	state, _, problem = api.apply(t, state, tcp)
+	if last = api.calls[len(api.calls)-1]; problem != "" || !strings.Contains(last, `"domains":[]`) || strings.Contains(last, "rules") || strings.Contains(last, `"target_port":80`) {
+		t.Errorf("off: %s %s", problem, last)
+	}
+	if _, changed, _ := api.apply(t, state, tcp); changed {
+		t.Error("off plans a change")
+	}
+
+	for d, ok := range map[string]bool{"example.com": true, "xn--mnchen-3ya.example": true, "a.b.example.com": true, "Example.com": false, "*.example.com": false, "example.com.": false, "example": false, "203.0.113.24": false} {
+		if _, errs := validateLBDomain(d, "domains"); (len(errs) == 0) != ok {
+			t.Errorf("%s: %v", d, errs)
+		}
+	}
+	for p, ok := range map[string]bool{"/api": true, "/a/b": true, "/api/": false, "api": false, "/": false, "/a b": false} {
+		if lbRulePathRe.MatchString(p) != ok {
+			t.Errorf("path %q", p)
+		}
+	}
+}
+
+// A rule can name a server from outside the VPC: the API must hear that it may join.
+func TestLoadBalancerRuleServersJoin(t *testing.T) {
+	api := &fakeLoadBalancerAPI{}
+	cfg := func(rule map[string]any) map[string]any {
+		l := map[string]any{"port": 80, "protocol": "http"}
+		if rule != nil {
+			l["rule"] = []any{rule}
+		}
+		return lbConfig([]any{l}, map[string]any{"connect_servers": true})
+	}
+	state, _, _ := api.apply(t, nil, cfg(nil))
+	state, _, problem := api.apply(t, state, cfg(map[string]any{"path": "/api", "server_ids": []any{lbTestTwo}}))
+	if last := api.calls[len(api.calls)-1]; problem != "" || !strings.Contains(last, `"connect_servers":true`) {
+		t.Errorf("named: %s %s", problem, last)
+	}
+	_, _, problem = api.apply(t, state, cfg(map[string]any{"path": "/api", "target_port": 8080}))
+	if last := api.calls[len(api.calls)-1]; problem != "" || strings.Contains(last, "connect_servers") {
+		t.Errorf("not named: %s %s", problem, last)
 	}
 }
 

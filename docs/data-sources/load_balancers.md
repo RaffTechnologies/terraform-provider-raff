@@ -34,6 +34,8 @@ Read-Only:
 - `connecting_server_ids` (List of String)
 - `connections` (Number)
 - `created_at` (String)
+- `domain_states` (List of Object) (see [below for nested schema](#nestedobjatt--load_balancers--domain_states))
+- `domains` (List of String)
 - `gateways_online` (Number)
 - `ha_enabled` (Boolean)
 - `id` (String)
@@ -55,6 +57,17 @@ Read-Only:
 - `vpc_id` (String)
 - `vpc_name` (String)
 
+<a id="nestedobjatt--load_balancers--domain_states"></a>
+### Nested Schema for `load_balancers.domain_states`
+
+Read-Only:
+
+- `detail` (String)
+- `domain` (String)
+- `expires_at` (String)
+- `status` (String)
+
+
 <a id="nestedobjatt--load_balancers--listener"></a>
 ### Nested Schema for `load_balancers.listener`
 
@@ -64,7 +77,10 @@ Read-Only:
 - `balance` (String)
 - `health_check` (List of Object) (see [below for nested schema](#nestedobjatt--load_balancers--listener--health_check))
 - `port` (Number)
+- `protocol` (String)
 - `proxy_protocol` (Boolean)
+- `rule` (List of Object) (see [below for nested schema](#nestedobjatt--load_balancers--listener--rule))
+- `sticky` (Boolean)
 - `target_port` (Number)
 
 <a id="nestedobjatt--load_balancers--listener--health_check"></a>
@@ -77,3 +93,14 @@ Read-Only:
 - `path` (String)
 - `rise` (Number)
 - `type` (String)
+
+
+<a id="nestedobjatt--load_balancers--listener--rule"></a>
+### Nested Schema for `load_balancers.listener.rule`
+
+Read-Only:
+
+- `domain` (String)
+- `path` (String)
+- `server_ids` (List of String)
+- `target_port` (Number)

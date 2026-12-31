@@ -12,7 +12,31 @@ Manages a Raff load balancer: one public address that shares visitors between se
 
 ## Example Usage
 
-### A website on two servers
+### A website with free HTTPS certificates
+
+The load balancer makes a certificate for each domain and renews it. Your servers get plain HTTP on port 80. Point each domain at `public_ip` with an A record: the HTTPS port opens with the first certificate. Port 80 needs no `listener`, it opens by itself and sends visitors to HTTPS.
+
+```terraform
+resource "raff_load_balancer" "shop" {
+  name       = "shop-lb"
+  vpc_id     = raff_vpc.shop.id
+  server_ids = raff_vm.web[*].id
+  domains    = ["example.com", "www.example.com"]
+
+  listener {
+    port     = 443
+    protocol = "https"
+    sticky   = true
+
+    rule {
+      path        = "/api"
+      target_port = 8080
+    }
+  }
+}
+```
+
+### A website whose servers hold the certificate
 
 ```terraform
 resource "raff_vpc" "shop" {
@@ -113,6 +137,7 @@ resource "raff_load_balancer" "shop" {
 ### Optional
 
 - `connect_servers` (Boolean) Add servers that are outside the VPC to it, while they run, whenever the servers or the tag change. With `new_vpc` the first ones always join.
+- `domains` (Set of String) Domains that get a free certificate for the `https` ports, each one by itself. Point each at `public_ip` with an A record: the certificate is made after that, and Terraform does not wait for it. The `raff_load_balancer` data source shows how far each one is.
 - `ha_enabled` (Boolean) A backup gateway that takes over when the first one stops, for twice the price. Toggles in place.
 - `new_vpc` (Block List, Max: 1) Creates a VPC with the load balancer and adds the servers to it while they run. It counts only when the load balancer is created, and a later change is ignored. Terraform does not manage this VPC: it stays after a destroy. To manage it, use a `raff_vpc` with `connect_servers`. (see [below for nested schema](#nestedblock--new_vpc))
 - `region` (String) Where the load balancer runs, for example `us-east` or `eu-central`. Left out, it goes where most of its servers are. A change replaces the load balancer, with a new address.
@@ -147,8 +172,11 @@ Optional:
 - `allowed_cidrs` (Set of String) IPv4 networks that may connect, for example `198.51.100.0/24`. Left out, everyone may.
 - `balance` (String) `roundrobin` gives each server its turn, `leastconn` picks the one with the fewest open connections.
 - `health_check` (Block List, Max: 1) How the load balancer sees that a server works. Left out, it opens a connection every 2 seconds. (see [below for nested schema](#nestedblock--listener--health_check))
-- `proxy_protocol` (Boolean) Tell the servers the visitor's address (PROXY protocol v2). Turn it on in the servers first.
-- `target_port` (Number) Port on the servers. Defaults to `port`.
+- `protocol` (String) `tcp` passes everything on as it is, so the servers hold the certificate. `http` reads each request, for `sticky` and `rule`. `https` does the same with a free certificate for each of `domains`, and the servers get plain HTTP. Next to an `https` port, port 80 must be `http` or left out.
+- `proxy_protocol` (Boolean) Tell the servers the visitor's address (PROXY protocol v2). Turn it on in the servers first. Only for `tcp`: with `http` and `https` the address is in `X-Forwarded-For`.
+- `rule` (Block List, Max: 20) Sends a domain, a path or both to another port or to other servers. The first one that fits wins, and everything else goes to the load balancer's servers. Only for `http` and `https`. (see [below for nested schema](#nestedblock--listener--rule))
+- `sticky` (Boolean) Keep a visitor on the same server, with a cookie. Only for `http` and `https`.
+- `target_port` (Number) Port on the servers. Defaults to `port`, or to 80 when `protocol` is `https`.
 
 <a id="nestedblock--listener--health_check"></a>
 ### Nested Schema for `listener.health_check`
@@ -160,6 +188,17 @@ Optional:
 - `path` (String) Path of an `http` check. Defaults to `/`.
 - `rise` (Number) Good checks in a row until it gets visitors again.
 - `type` (String) `tcp` opens a connection, `http` asks for `path` and expects an answer from 200 to 399.
+
+
+<a id="nestedblock--listener--rule"></a>
+### Nested Schema for `listener.rule`
+
+Optional:
+
+- `domain` (String) The domain a visitor asks for. Left out, any. On an `https` port it must be one of `domains`.
+- `path` (String) The start of the path. `/api` also means `/api/users`, but not `/apis`. Left out, any.
+- `server_ids` (Set of String) Servers in the VPC that answer these visitors. Left out, the load balancer's own.
+- `target_port` (Number) Port on the servers. Defaults to the `target_port` of the listener.
 
 
 

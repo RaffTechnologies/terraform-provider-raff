@@ -23,16 +23,26 @@ func loadBalancerComputedSchema() map[string]*schema.Schema {
 		return &schema.Schema{Type: schema.TypeList, Computed: true, Description: desc, Elem: &schema.Schema{Type: schema.TypeString}}
 	}
 	return map[string]*schema.Schema{
-		"id":                    text("Load balancer ID."),
-		"name":                  text(""),
-		"account_id":            text(""),
-		"project_id":            text(""),
-		"vpc_id":                text("VPC of the load balancer and its servers."),
-		"vpc_name":              text(""),
-		"region":                text(""),
-		"status":                text("`creating`, `active`, `updating`, `failed` or `deleting`."),
-		"status_detail":         text("Why the status is `failed`, or which server could not join the VPC."),
-		"public_ip":             text("Public IPv4 address."),
+		"id":            text("Load balancer ID."),
+		"name":          text(""),
+		"account_id":    text(""),
+		"project_id":    text(""),
+		"vpc_id":        text("VPC of the load balancer and its servers."),
+		"vpc_name":      text(""),
+		"region":        text(""),
+		"status":        text("`creating`, `active`, `updating`, `failed` or `deleting`."),
+		"status_detail": text("Why the status is `failed`, or which server could not join the VPC."),
+		"public_ip":     text("Public IPv4 address."),
+		"domains":       list("Domains that get a free certificate for the `https` ports."),
+		"domain_states": {
+			Type: schema.TypeList, Computed: true, Description: "How far the certificate of each domain is.",
+			Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+				"domain":     text(""),
+				"status":     text("`waiting` (its DNS record does not lead here yet), `issuing`, `active` or `failed`."),
+				"detail":     text("What you have to do, or why it failed."),
+				"expires_at": text("When the certificate ends. It renews itself. Empty while there is none."),
+			}},
+		},
 		"server_ids":            list("Servers picked one by one."),
 		"tag_id":                text("The tag whose servers get the visitors."),
 		"standby_region":        text("Servers of this region get visitors only while no other server answers."),
@@ -51,10 +61,19 @@ func loadBalancerComputedSchema() map[string]*schema.Schema {
 			Type: schema.TypeList, Computed: true, Description: "The open ports.",
 			Elem: &schema.Resource{Schema: map[string]*schema.Schema{
 				"port":           number(""),
+				"protocol":       text("`tcp`, `http` or `https`."),
 				"target_port":    number("Port on the servers."),
 				"balance":        text(""),
 				"proxy_protocol": {Type: schema.TypeBool, Computed: true},
 				"allowed_cidrs":  list("Who may connect. Empty means everyone."),
+				"sticky":         {Type: schema.TypeBool, Computed: true, Description: "Whether a visitor stays on the same server."},
+				"rule": {
+					Type: schema.TypeList, Computed: true, Description: "Which domains and paths go elsewhere. The first one that fits wins.",
+					Elem: &schema.Resource{Schema: map[string]*schema.Schema{
+						"domain": text("Empty means any."), "path": text("Empty means any."), "target_port": number("Port on the servers."),
+						"server_ids": list("Empty means the load balancer's own."),
+					}},
+				},
 				"health_check": {
 					Type: schema.TypeList, Computed: true,
 					Elem: &schema.Resource{Schema: map[string]*schema.Schema{
@@ -136,6 +155,23 @@ func dataSourceLoadBalancersRead(ctx context.Context, d *schema.ResourceData, me
 	return nil
 }
 
+func lbRulesToMaps(rules *[]raff.LoadBalancerRule) []map[string]any {
+	out := []map[string]any{}
+	if rules == nil {
+		return out
+	}
+	for _, r := range *rules {
+		servers := []string{}
+		if r.ServerIds != nil {
+			for _, id := range *r.ServerIds {
+				servers = append(servers, id.String())
+			}
+		}
+		out = append(out, map[string]any{"domain": raff.StringValue(r.Domain), "path": raff.StringValue(r.Path), "target_port": intOr(r.TargetPort, 0), "server_ids": servers})
+	}
+	return out
+}
+
 func loadBalancerToMap(lb *raff.LoadBalancer) map[string]any {
 	servers := []string{}
 	if lb.Targets.ServerIds != nil {
@@ -149,10 +185,28 @@ func loadBalancerToMap(lb *raff.LoadBalancer) map[string]any {
 			joining = append(joining, id.String())
 		}
 	}
+	domains := []string{}
+	if lb.Domains != nil {
+		domains = *lb.Domains
+	}
+	domainStates := []map[string]any{}
+	if lb.DomainStates != nil {
+		for _, s := range *lb.DomainStates {
+			until := ""
+			if s.ExpiresAt != nil {
+				until = s.ExpiresAt.UTC().Format(time.RFC3339)
+			}
+			domainStates = append(domainStates, map[string]any{"domain": s.Domain, "status": s.Status, "detail": raff.StringValue(s.Detail), "expires_at": until})
+		}
+	}
 	listeners := make([]map[string]any, 0, len(lb.Listeners))
 	for _, l := range lb.Listeners {
-		m := map[string]any{"port": l.Port, "target_port": intOr(l.TargetPort, l.Port), "balance": string(spec.LoadBalancerListenerBalanceRoundrobin),
-			"proxy_protocol": l.ProxyProtocol != nil && *l.ProxyProtocol, "allowed_cidrs": []string{}}
+		m := map[string]any{"port": l.Port, "protocol": string(spec.LoadBalancerListenerProtocolTCP), "target_port": intOr(l.TargetPort, l.Port),
+			"balance": string(spec.LoadBalancerListenerBalanceRoundrobin), "proxy_protocol": l.ProxyProtocol != nil && *l.ProxyProtocol, "allowed_cidrs": []string{},
+			"sticky": l.Sticky != nil && *l.Sticky, "rule": lbRulesToMaps(l.Rules)}
+		if l.Protocol != nil && *l.Protocol != "" {
+			m["protocol"] = string(*l.Protocol)
+		}
 		if l.Balance != nil {
 			m["balance"] = string(*l.Balance)
 		}
@@ -172,7 +226,7 @@ func loadBalancerToMap(lb *raff.LoadBalancer) map[string]any {
 	m := map[string]any{
 		"id": lb.ID.String(), "name": lb.Name, "project_id": lb.ProjectID.String(), "vpc_id": lb.VpcID.String(),
 		"vpc_name": raff.StringValue(lb.VpcName), "region": lb.Region, "status": lb.Status, "status_detail": raff.StringValue(lb.StatusDetail),
-		"public_ip": lb.PublicIP, "server_ids": servers, "tag_id": raff.StringValue(lb.Targets.TagID), "listener": listeners,
+		"public_ip": lb.PublicIP, "domains": domains, "domain_states": domainStates, "server_ids": servers, "tag_id": raff.StringValue(lb.Targets.TagID), "listener": listeners,
 		"standby_region": raff.StringValue(lb.Targets.StandbyRegion), "size": string(lb.Size), "ha_enabled": lb.HaEnabled, "billing_type": string(lb.BillingType), "connecting_server_ids": joining,
 		"gateways_online": intOr(lb.GatewaysOnline, 0), "connections": intOr(lb.Connections, 0), "max_connections": intOr(lb.MaxConnections, 0),
 	}

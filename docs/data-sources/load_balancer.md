@@ -26,6 +26,8 @@ Reads a single Raff load balancer by ID.
 - `connecting_server_ids` (List of String) Servers that are still joining the VPC.
 - `connections` (Number) Connections open now.
 - `created_at` (String)
+- `domain_states` (List of Object) How far the certificate of each domain is. (see [below for nested schema](#nestedatt--domain_states))
+- `domains` (List of String) Domains that get a free certificate for the `https` ports.
 - `gateways_online` (Number) How many gateways are up, of 1, or of 2 with `ha_enabled`.
 - `ha_enabled` (Boolean) Whether it has a backup gateway.
 - `listener` (List of Object) The open ports. (see [below for nested schema](#nestedatt--listener))
@@ -46,6 +48,17 @@ Reads a single Raff load balancer by ID.
 - `vpc_id` (String) VPC of the load balancer and its servers.
 - `vpc_name` (String)
 
+<a id="nestedatt--domain_states"></a>
+### Nested Schema for `domain_states`
+
+Read-Only:
+
+- `detail` (String)
+- `domain` (String)
+- `expires_at` (String)
+- `status` (String)
+
+
 <a id="nestedatt--listener"></a>
 ### Nested Schema for `listener`
 
@@ -55,7 +68,10 @@ Read-Only:
 - `balance` (String)
 - `health_check` (List of Object) (see [below for nested schema](#nestedobjatt--listener--health_check))
 - `port` (Number)
+- `protocol` (String)
 - `proxy_protocol` (Boolean)
+- `rule` (List of Object) (see [below for nested schema](#nestedobjatt--listener--rule))
+- `sticky` (Boolean)
 - `target_port` (Number)
 
 <a id="nestedobjatt--listener--health_check"></a>
@@ -68,3 +84,14 @@ Read-Only:
 - `path` (String)
 - `rise` (Number)
 - `type` (String)
+
+
+<a id="nestedobjatt--listener--rule"></a>
+### Nested Schema for `listener.rule`
+
+Read-Only:
+
+- `domain` (String)
+- `path` (String)
+- `server_ids` (List of String)
+- `target_port` (Number)
