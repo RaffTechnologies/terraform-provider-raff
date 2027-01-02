@@ -32,7 +32,7 @@ func resourceLoadBalancer() *schema.Resource {
 	port := validation.IntBetween(1, 65535)
 	return &schema.Resource{
 		Description: "Manages a Raff load balancer: one public address that shares visitors between servers of one VPC. " +
-			"Its address changes only when the load balancer is replaced, which a new `vpc_id` or `region` does.",
+			"Its address changes only with `ip_id`, and when the load balancer is replaced, which a new `vpc_id` or `region` does.",
 		CreateContext: resourceLoadBalancerCreate,
 		ReadContext:   resourceLoadBalancerRead,
 		UpdateContext: resourceLoadBalancerUpdate,
@@ -42,6 +42,9 @@ func resourceLoadBalancer() *schema.Resource {
 		CustomizeDiff: customdiff.All(
 			customdiff.ComputedIf("price_per_month", loadBalancerResizes),
 			customdiff.ComputedIf("max_connections", loadBalancerResizes),
+			customdiff.ComputedIf("public_ip", func(_ context.Context, d *schema.ResourceDiff, _ any) bool {
+				return d.Id() != "" && d.HasChange("ip_id")
+			}),
 		),
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(45 * time.Minute),
@@ -101,6 +104,15 @@ func resourceLoadBalancer() *schema.Resource {
 				ForceNew: true,
 				Description: "Where the load balancer runs, for example `us-east` or `eu-central`. Left out, it goes where most of its servers are. " +
 					"A change replaces the load balancer, with a new address.",
+			},
+			"ip_id": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				Computed:     true,
+				ValidateFunc: validation.IsUUID,
+				Description: "Public IPv4 address. For a new load balancer a free reserved one (`raff_ip` ID); left out, it gets a new address. " +
+					"Changes in place, also to the address a server has now (`raff_ip` data source): some visitors may wait up to 20 seconds while it moves, and that server gets another address. " +
+					"An address you did not reserve is gone after a change.",
 			},
 			"size": {
 				Type:     schema.TypeString,
@@ -396,6 +408,13 @@ func resourceLoadBalancerCreate(ctx context.Context, d *schema.ResourceData, met
 	if region := d.Get("region").(string); region != "" {
 		req.Region = raff.String(region)
 	}
+	if ip := d.Get("ip_id").(string); ip != "" {
+		id, err := uuid.Parse(ip)
+		if err != nil {
+			return diag.Errorf("ip_id: %s", err)
+		}
+		req.IPID = &id
+	}
 	if req.NewVpc, err = expandLBNewVPC(d.Get("new_vpc").([]any)); err != nil {
 		return diag.FromErr(err)
 	}
@@ -478,14 +497,42 @@ func resourceLoadBalancerUpdate(ctx context.Context, d *schema.ResourceData, met
 	if d.HasChange("ha_enabled") {
 		req.HaEnabled = raff.Bool(d.Get("ha_enabled").(bool))
 	}
-	if *req == (raff.UpdateLoadBalancerRequest{}) {
+	newIP := d.HasChange("ip_id") && d.Get("ip_id").(string) != ""
+	if *req == (raff.UpdateLoadBalancerRequest{}) && !newIP {
 		return resourceLoadBalancerRead(ctx, d, meta) // connect_servers was taken out: nothing to tell the API
 	}
-	if _, _, err := client.LoadBalancers.Update(ctx, d.Id(), req); err != nil {
-		d.Partial(true) // the state keeps what runs, so the next plan shows the change again
-		return diag.FromErr(err)
+	if *req != (raff.UpdateLoadBalancerRequest{}) {
+		if _, _, err := client.LoadBalancers.Update(ctx, d.Id(), req); err != nil {
+			d.Partial(true) // the state keeps what runs, so the next plan shows the change again
+			return diag.FromErr(err)
+		}
+	}
+	if newIP {
+		if err := changeLoadBalancerIP(ctx, d, client); err != nil {
+			d.Partial(true)
+			return diag.FromErr(err)
+		}
 	}
 	return waitForLoadBalancer(ctx, d, client, schema.TimeoutUpdate)
+}
+
+// changeLoadBalancerIP comes after the other changes: the API makes one at a time.
+func changeLoadBalancerIP(ctx context.Context, d *schema.ResourceData, client *raff.Client) error {
+	ip, err := uuid.Parse(d.Get("ip_id").(string))
+	if err != nil {
+		return fmt.Errorf("ip_id: %w", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, d.Timeout(schema.TimeoutUpdate))
+	defer cancel()
+	if _, err := client.LoadBalancers.WaitForActive(waitCtx, d.Id()); err != nil {
+		return err
+	}
+	gets := spec.ChangeLoadBalancerIPRequestServerGetsNewAddress
+	if _, _, err := client.LoadBalancers.ChangeIP(ctx, d.Id(), &raff.ChangeLoadBalancerIPRequest{IPID: ip, ServerGets: &gets}); err != nil {
+		return err
+	}
+	_, err = client.LoadBalancers.WaitForIP(waitCtx, d.Id())
+	return err
 }
 
 func resourceLoadBalancerDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {

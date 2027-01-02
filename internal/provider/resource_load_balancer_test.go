@@ -28,6 +28,7 @@ type fakeLoadBalancerAPI struct {
 	mu     sync.Mutex
 	lb     map[string]any
 	refuse string
+	giveUp string // why a change of the address ends without one
 	calls  []string
 }
 
@@ -92,10 +93,23 @@ func (f *fakeLoadBalancerAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	delete(f.lb, "address_change") // it is over with the next question
 	switch {
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ip"):
+		if f.giveUp != "" {
+			f.lb["address_error"] = f.giveUp
+		} else {
+			f.lb["public_ip_id"], f.lb["public_ip"] = body["ip_id"], "203.0.113.42"
+		}
+		f.lb["address_change"] = map[string]any{"step": "building"}
+		w.WriteHeader(http.StatusAccepted)
 	case r.Method == http.MethodPost:
 		f.lb = map[string]any{"id": lbTestID, "project_id": lbTestVPC, "vpc_id": body["vpc_id"], "region": "us-east", "status": "active", "public_ip": "203.0.113.24",
 			"size": "small", "ha_enabled": false, "billing_type": "subscription"}
+		f.lb["public_ip_id"] = lbTestTag
+		if body["ip_id"] != nil {
+			f.lb["public_ip_id"] = body["ip_id"]
+		}
 		if body["new_vpc"] != nil {
 			f.lb["vpc_id"] = lbNewVPC
 		}
@@ -249,6 +263,43 @@ func TestLoadBalancerSize(t *testing.T) {
 	state, _, problem = api.apply(t, state, lbConfig(port, nil))
 	if last := api.calls[len(api.calls)-1]; problem != "" || last != `PATCH {"ha_enabled":false,"size":"small"}` || state.Attributes["size"] != "small" {
 		t.Errorf("back: %s %s", problem, last)
+	}
+}
+
+// The address changes in place, after the other changes, and a change that was given up stays planned.
+func TestLoadBalancerIP(t *testing.T) {
+	api := &fakeLoadBalancerAPI{}
+	port := []any{map[string]any{"port": 80}}
+	with := func(ip string, more map[string]any) map[string]any {
+		cfg := lbConfig(port, more)
+		if ip != "" {
+			cfg["ip_id"] = ip
+		}
+		return cfg
+	}
+	state, _, problem := api.apply(t, nil, with(lbTestOne, nil))
+	if last := api.calls[len(api.calls)-1]; problem != "" || !strings.Contains(last, `"ip_id":"`+lbTestOne+`"`) || state.Attributes["ip_id"] != lbTestOne {
+		t.Fatalf("create: %s %s", problem, last)
+	}
+	if _, changed, _ := api.apply(t, state, with("", nil)); changed {
+		t.Error("an ip_id that is left out plans a change")
+	}
+	cfg := with(lbTestTwo, map[string]any{"size": "medium"})
+	diff, err := resourceLoadBalancer().SimpleDiff(context.Background(), state, terraform.NewResourceConfigRaw(cfg), nil)
+	if err != nil || diff.RequiresNew() || !diff.Attributes["public_ip"].NewComputed {
+		t.Errorf("plan: %v %+v", err, diff)
+	}
+	state, _, problem = api.apply(t, state, cfg)
+	if n := len(api.calls); problem != "" || api.calls[n-2] != `PATCH {"size":"medium"}` || api.calls[n-1] != `POST {"ip_id":"`+lbTestTwo+`","server_gets":"new_address"}` {
+		t.Errorf("change: %s %v", problem, api.calls)
+	}
+	if state.Attributes["ip_id"] != lbTestTwo || state.Attributes["public_ip"] != "203.0.113.42" {
+		t.Errorf("state: %+v", state.Attributes)
+	}
+	api.giveUp = "It could not reach all of your servers."
+	after, _, problem := api.apply(t, state, with(lbTestOne, map[string]any{"size": "medium"}))
+	if !strings.Contains(problem, api.giveUp) || after.Attributes["ip_id"] != lbTestTwo {
+		t.Errorf("given up: %q, the state says %s", problem, after.Attributes["ip_id"])
 	}
 }
 

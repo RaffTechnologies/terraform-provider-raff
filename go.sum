@@ -180,6 +180,8 @@ github.com/rafftechnologies/raff-go v0.9.3 h1:O0hH/2eYMH2dFCxnURfpokb7isjS89Wau0
 github.com/rafftechnologies/raff-go v0.9.3/go.mod h1:2jrdBORNU4vgjamAkKr5RALA2nGwlmo72LGsc1avht4=
 github.com/rafftechnologies/raff-go v0.9.4 h1:otWHzmR0JIvGQTDkv+DKTCNfIgCPFPvJ90V471UshFA=
 github.com/rafftechnologies/raff-go v0.9.4/go.mod h1:2jrdBORNU4vgjamAkKr5RALA2nGwlmo72LGsc1avht4=
+github.com/rafftechnologies/raff-go v0.9.5 h1:QVoD+XqYJYgUjrFe81b+13RvsF8K71Ja+cHXOS1SXGk=
+github.com/rafftechnologies/raff-go v0.9.5/go.mod h1:2jrdBORNU4vgjamAkKr5RALA2nGwlmo72LGsc1avht4=
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
 github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
 github.com/sergi/go-diff v1.3.2-0.20230802210424-5b0b94c5c0d3 h1:n661drycOFuPLCN3Uc8sB6B/s6Z4t2xvBgU1htSHuq8=

@@ -39,6 +39,7 @@ Read-Only:
 - `gateways_online` (Number)
 - `ha_enabled` (Boolean)
 - `id` (String)
+- `ip_id` (String)
 - `listener` (List of Object) (see [below for nested schema](#nestedobjatt--load_balancers--listener))
 - `max_connections` (Number)
 - `name` (String)

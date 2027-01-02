@@ -33,6 +33,7 @@ func loadBalancerComputedSchema() map[string]*schema.Schema {
 		"status":        text("`creating`, `active`, `updating`, `failed` or `deleting`."),
 		"status_detail": text("Why the status is `failed`, or which server could not join the VPC."),
 		"public_ip":     text("Public IPv4 address."),
+		"ip_id":         text("ID of the public address."),
 		"domains":       list("Domains that get a free certificate for the `https` ports."),
 		"domain_states": {
 			Type: schema.TypeList, Computed: true, Description: "How far the certificate of each domain is.",
@@ -232,6 +233,9 @@ func loadBalancerToMap(lb *raff.LoadBalancer) map[string]any {
 	}
 	if lb.AccountID != nil {
 		m["account_id"] = lb.AccountID.String()
+	}
+	if lb.PublicIPID != nil {
+		m["ip_id"] = lb.PublicIPID.String()
 	}
 	if lb.PricePerHour != nil {
 		m["price_per_hour"] = *lb.PricePerHour

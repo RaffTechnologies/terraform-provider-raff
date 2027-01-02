@@ -124,7 +124,28 @@ resource "raff_load_balancer" "shop" {
 
 `new_vpc` counts only when the load balancer is created. `vpc_id` holds the ID of the new VPC afterwards. Terraform does not manage it, so it stays after a destroy.
 
-~> **Note:** The address belongs to the load balancer. Destroying or replacing it (a new `vpc_id`) gives the address up for good, so change your DNS record first. A new `size` or `ha_enabled` keeps it.
+### With your own IP
+
+```terraform
+resource "raff_ip" "shop" {
+  region = "us-east"
+}
+
+resource "raff_load_balancer" "shop" {
+  name       = "shop-lb"
+  vpc_id     = raff_vpc.shop.id
+  server_ids = raff_vm.web[*].id
+  ip_id      = raff_ip.shop.id
+
+  listener {
+    port = 80
+  }
+}
+```
+
+A new `ip_id` changes the address of a running load balancer in place. It can be the address a server has now, so domains that point to that server reach the load balancer with no DNS change. The server gets another address, and some visitors may wait up to 20 seconds while it moves.
+
+~> **Note:** Without `ip_id` the address belongs to the load balancer. Destroying or replacing it (a new `vpc_id`) gives the address up for good, so change your DNS record first. A new `size` or `ha_enabled` keeps it. An address from `raff_ip` stays yours.
 
 {{ .SchemaMarkdown | trimspace }}
 

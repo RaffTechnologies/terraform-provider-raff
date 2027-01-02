@@ -30,6 +30,7 @@ Reads a single Raff load balancer by ID.
 - `domains` (List of String) Domains that get a free certificate for the `https` ports.
 - `gateways_online` (Number) How many gateways are up, of 1, or of 2 with `ha_enabled`.
 - `ha_enabled` (Boolean) Whether it has a backup gateway.
+- `ip_id` (String) ID of the public address.
 - `listener` (List of Object) The open ports. (see [below for nested schema](#nestedatt--listener))
 - `max_connections` (Number) Connections it holds open at the same time.
 - `name` (String)
